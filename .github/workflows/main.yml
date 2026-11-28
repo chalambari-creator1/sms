@@ -25,7 +25,7 @@ jobs:
           set -e
           P=sms-app
           J=$P/app/src/main/java/com/mohsenm/smsapp
-          mkdir -p $J $P/app/src/main/res/values
+          mkdir -p $J $P/app/src/main/res/values $P/app/src/main/res/drawable
 
           cat > $P/settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -82,6 +82,23 @@ jobs:
           <resources>
               <string name="app_name">پیامک من</string>
           </resources>
+          EOF
+
+          cat > $P/app/src/main/res/drawable/ic_app.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#1565C0" android:pathData="M24,2C11.85,2 2,10.95 2,22c0,6.1 3.05,11.55 7.9,15.15L8,46l10.25,-4.55c1.85,0.5 3.8,0.75 5.75,0.75 12.15,0 22,-8.95 22,-20S36.15,2 24,2z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M13,13h22c1.1,0 2,0.9 2,2v13c0,1.1 -0.9,2 -2,2H23l-6,5v-5h-4c-1.1,0 -2,-0.9 -2,-2V15c0,-1.1 0.9,-2 2,-2z" />
+              <path android:fillColor="#1565C0" android:pathData="M16,18h16v2H16zM16,23h12v2H16z" />
+          </vector>
+          EOF
+
+          cat > $P/app/src/main/res/drawable/ic_notification.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M4,4h16c1.1,0 2,0.9 2,2v11c0,1.1 -0.9,2 -2,2H9l-5,3v-3H4c-1.1,0 -2,-0.9 -2,-2V6c0,-1.1 0.9,-2 2,-2z" />
+              <path android:fillColor="#FF1565C0" android:pathData="M6,8h12v1.5H6zM6,12h9v1.5H6z" />
+          </vector>
           EOF
 
           cat > $P/app/src/main/AndroidManifest.xml <<'EOF'
@@ -165,6 +182,7 @@ jobs:
 
                   <receiver android:name=".SentReceiver" android:exported="false" />
                   <receiver android:name=".CopyReceiver" android:exported="false" />
+                  <receiver android:name=".InlineReplyReceiver" android:exported="false" />
               </application>
           </manifest>
           EOF
@@ -381,6 +399,7 @@ jobs:
 
           import android.app.Activity
           import android.app.Service
+          import android.app.RemoteInput
           import android.content.BroadcastReceiver
           import android.content.ContentValues
           import android.content.Context
@@ -438,6 +457,22 @@ jobs:
                           ctx.contentResolver.update(uri, v, null, null)
                       }
                   } catch (e: Exception) {
+                  }
+              }
+          }
+
+          class InlineReplyReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  val address = intent.getStringExtra("address") ?: return
+                  val reply = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(Notifier.KEY_REPLY)?.toString()?.trim()
+                  if (reply.isNullOrBlank()) return
+                  val error = Sender.send(ctx, address, reply)
+                  val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+                  if (error == null) {
+                      android.widget.Toast.makeText(ctx, "پاسخ ارسال شد", android.widget.Toast.LENGTH_SHORT).show()
+                      nm.cancel(address.hashCode())
+                  } else {
+                      android.widget.Toast.makeText(ctx, "ارسال ناموفق: $error", android.widget.Toast.LENGTH_LONG).show()
                   }
               }
           }
@@ -502,41 +537,55 @@ jobs:
           import android.app.NotificationChannel
           import android.app.NotificationManager
           import android.app.PendingIntent
+          import android.app.RemoteInput
           import android.content.Context
           import android.content.Intent
 
           object Notifier {
-              private const val CHANNEL = "sms_incoming"
+              const val KEY_REPLY = "sms_inline_reply"
 
               fun show(ctx: Context, address: String, body: String) {
+                  val prefs = ctx.getSharedPreferences("notifications", Context.MODE_PRIVATE)
+                  if (prefs.getBoolean("notifications_enabled", true).not()) return
                   val nm = ctx.getSystemService(NotificationManager::class.java)
-                  nm.createNotificationChannel(
-                      NotificationChannel(CHANNEL, "پیامک‌های دریافتی", NotificationManager.IMPORTANCE_HIGH)
-                  )
+                  val channelId = if (prefs.getBoolean("vibrate", true)) "sms_incoming_vib" else "sms_incoming_silent"
+                  val channel = NotificationChannel(channelId, "پیامک‌های دریافتی", NotificationManager.IMPORTANCE_HIGH)
+                  channel.description = "اعلان پیامک‌های جدید"
+                  channel.enableVibration(prefs.getBoolean("vibrate", true))
+                  nm.createNotificationChannel(channel)
                   val id = address.hashCode()
                   val open = Intent(ctx, ChatActivity::class.java)
                       .putExtra("address", address)
                       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                  val pi = PendingIntent.getActivity(
-                      ctx, id, open,
-                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                  )
-                  val b = Notification.Builder(ctx, CHANNEL)
-                      .setSmallIcon(android.R.drawable.sym_action_chat)
-                      .setContentTitle(Utils.contactName(ctx, address))
-                      .setContentText(body)
-                      .setStyle(Notification.BigTextStyle().bigText(body))
+                  val pi = PendingIntent.getActivity(ctx, id, open,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val showPreview = prefs.getBoolean("preview", true)
+                  val visibleBody = if (showPreview) body else "پیام جدید دریافت شد"
+                  val b = Notification.Builder(ctx, channelId)
+                      .setSmallIcon(R.drawable.ic_notification)
+                      .setContentTitle(if (showPreview) Utils.contactName(ctx, address) else "پیام جدید")
+                      .setContentText(visibleBody)
+                      .setStyle(Notification.BigTextStyle().bigText(visibleBody))
                       .setContentIntent(pi)
                       .setAutoCancel(true)
                       .setCategory(Notification.CATEGORY_MESSAGE)
-                  val code = Utils.findCode(body)
-                  if (code != null) {
-                      val ci = Intent(ctx, CopyReceiver::class.java).putExtra("code", code)
-                      val cpi = PendingIntent.getBroadcast(
-                          ctx, id, ci,
-                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                      )
-                      b.addAction(android.R.drawable.ic_menu_edit, "کپی کد " + code, cpi)
+                      .setPriority(Notification.PRIORITY_HIGH)
+                  if (prefs.getBoolean("inline_reply", true)) {
+                      val replyIntent = Intent(ctx, InlineReplyReceiver::class.java).putExtra("address", address)
+                      val replyPi = PendingIntent.getBroadcast(ctx, id + 100000, replyIntent,
+                          PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                      val remoteInput = RemoteInput.Builder(KEY_REPLY).setLabel("پاسخ را بنویسید…").build()
+                      b.addAction(Notification.Action.Builder(android.R.drawable.ic_menu_send, "پاسخ", replyPi)
+                          .addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build())
+                  }
+                  if (prefs.getBoolean("copy_code_action", true)) {
+                      val code = Utils.findCode(body)
+                      if (code != null) {
+                          val ci = Intent(ctx, CopyReceiver::class.java).putExtra("code", code)
+                          val cpi = PendingIntent.getBroadcast(ctx, id + 200000, ci,
+                              PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                          b.addAction(android.R.drawable.ic_menu_edit, "کپی کد $code", cpi)
+                      }
                   }
                   nm.notify(id, b.build())
               }
@@ -1108,6 +1157,9 @@ jobs:
 
               // سوایپ افقی از هر نقطه صفحه (نه فقط لبه) برای بازگشت، مشابه تلگرام
               override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                  if (!getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("swipe_back", true)) {
+                      return super.dispatchTouchEvent(event)
+                  }
                   when (event.actionMasked) {
                       MotionEvent.ACTION_DOWN -> {
                           backSwipeTracking = true
@@ -1358,21 +1410,25 @@ jobs:
                       Toast.makeText(this, "برای حذف پیام، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
                       return
                   }
-                  android.app.AlertDialog.Builder(this)
-                      .setTitle("حذف پیام")
-                      .setMessage("این پیام از پیامک‌های ذخیره‌شده گوشی حذف شود؟")
-                      .setNegativeButton("انصراف", null)
-                      .setPositiveButton("حذف") { _, _ ->
-                          try {
-                              val uri = Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, message.id.toString())
-                              val count = contentResolver.delete(uri, null, null)
-                              if (count > 0) Toast.makeText(this, "پیام حذف شد", Toast.LENGTH_SHORT).show()
-                              else Toast.makeText(this, "حذف پیام انجام نشد", Toast.LENGTH_SHORT).show()
-                              load()
-                          } catch (e: Exception) {
-                              Toast.makeText(this, "خطا در حذف پیام: ${e.message}", Toast.LENGTH_LONG).show()
-                          }
-                      }.show()
+                  val performDelete = {
+                      try {
+                          val uri = Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, message.id.toString())
+                          val count = contentResolver.delete(uri, null, null)
+                          if (count > 0) Toast.makeText(this, "پیام حذف شد", Toast.LENGTH_SHORT).show()
+                          else Toast.makeText(this, "حذف پیام انجام نشد", Toast.LENGTH_SHORT).show()
+                          load()
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "خطا در حذف پیام: ${e.message}", Toast.LENGTH_LONG).show()
+                      }
+                  }
+                  if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("confirm_delete", true)) {
+                      android.app.AlertDialog.Builder(this)
+                          .setTitle("حذف پیام")
+                          .setMessage("این پیام از پیامک‌های ذخیره‌شده گوشی حذف شود؟")
+                          .setNegativeButton("انصراف", null)
+                          .setPositiveButton("حذف") { _, _ -> performDelete() }
+                          .show()
+                  } else performDelete()
               }
 
               private fun addNumberToContacts() {
@@ -1445,6 +1501,9 @@ jobs:
                                   override fun onClick(widget: View) {
                                       val value = Utils.normalizeDigits(m.body.substring(start, end)).replace(Regex("[\\s-]"), "")
                                       Utils.copy(this@ChatActivity, "code", value)
+                                      if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("copy_vibrate", true)) {
+                                          widget.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                                      }
                                       Toast.makeText(this@ChatActivity, "کد یا شماره کپی شد", Toast.LENGTH_SHORT).show()
                                   }
                                   override fun updateDrawState(ds: TextPaint) {
@@ -1460,6 +1519,7 @@ jobs:
                       bubble.textSize = prefs.getInt("text_size", 15).toFloat()
                       bubble.typeface = when (prefs.getString("font", "sans")) {
                           "serif" -> Typeface.SERIF
+                          "mono" -> Typeface.MONOSPACE
                           else -> Typeface.DEFAULT
                       }
                       val dark = prefs.getBoolean("dark_mode", false)
@@ -1467,7 +1527,8 @@ jobs:
                       bubble.setTextColor(if (outgoing || dark) Color.WHITE else 0xFF212121.toInt())
                       val bg = GradientDrawable()
                       bg.cornerRadius = dp(prefs.getInt("bubble_radius", 14)).toFloat()
-                      bg.setColor(if (outgoing) accent else if (dark) 0xFF343434.toInt() else 0xFFE6E6E6.toInt())
+                      val incomingAccent = prefs.getInt("incoming_accent", 0xFFE6E6E6.toInt())
+                      bg.setColor(if (outgoing) accent else if (dark) 0xFF343434.toInt() else incomingAccent)
                       bubble.background = bg
                       bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
                       bubble.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -1528,6 +1589,7 @@ jobs:
                           ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                       )
                       bp.gravity = g
+                      bp.bottomMargin = dp(prefs.getInt("message_spacing", 8))
                       wrap.addView(bubble, bp)
 
                       val meta = TextView(this@ChatActivity)
@@ -1586,7 +1648,7 @@ jobs:
           }
           EOF
 
-      - name: Add appearance settings
+      - name: Add expanded settings
         run: |
           cat > sms-app/app/src/main/java/com/mohsenm/smsapp/SettingsActivity.kt <<'EOF'
           package com.mohsenm.smsapp
@@ -1595,7 +1657,6 @@ jobs:
           import android.graphics.Color
           import android.graphics.Typeface
           import android.os.Bundle
-          import android.view.Gravity
           import android.view.View
           import android.widget.ArrayAdapter
           import android.widget.Button
@@ -1604,106 +1665,105 @@ jobs:
           import android.widget.Spinner
           import android.widget.Switch
           import android.widget.TextView
-          import android.widget.Toast
 
           class SettingsActivity : Activity() {
-              private val prefs by lazy { getSharedPreferences("appearance", MODE_PRIVATE) }
+              private val appearance by lazy { getSharedPreferences("appearance", MODE_PRIVATE) }
+              private val notifications by lazy { getSharedPreferences("notifications", MODE_PRIVATE) }
               private fun dp(v: Int) = Utils.dp(this, v)
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  val dark = appearance.getBoolean("dark_mode", false)
+                  val fg = if (dark) Color.WHITE else Color.BLACK
+                  val muted = if (dark) 0xFFBDBDBD.toInt() else 0xFF666666.toInt()
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      layoutDirection = View.LAYOUT_DIRECTION_LTR
-                      setPadding(dp(20), dp(16), dp(20), dp(20))
-                      setBackgroundColor(if (prefs.getBoolean("dark_mode", false)) 0xFF181818.toInt() else Color.WHITE)
+                      setPadding(dp(20), dp(18), dp(20), dp(28))
+                      setBackgroundColor(if (dark) 0xFF181818.toInt() else 0xFFF7F8FA.toInt())
                   }
-                  fun label(value: String) {
+                  fun section(title: String) {
                       root.addView(TextView(this).apply {
-                          text = value
-                          textSize = 15f
-                          setTextColor(if (prefs.getBoolean("dark_mode", false)) Color.WHITE else Color.DKGRAY)
-                          setPadding(0, dp(14), 0, dp(6))
+                          text = title; textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+                          setTextColor(0xFF1565C0.toInt()); setPadding(0, dp(22), 0, dp(8))
                       })
                   }
+                  fun heading(title: String) {
+                      root.addView(TextView(this).apply { text = title; textSize = 15f; setTextColor(fg); setPadding(0, dp(10), 0, dp(5)) })
+                  }
+                  fun toggle(title: String, prefs: android.content.SharedPreferences, key: String, default: Boolean) {
+                      root.addView(Switch(this).apply {
+                          text = title; textSize = 15f; setTextColor(fg)
+                          isChecked = prefs.getBoolean(key, default)
+                          setPadding(0, dp(8), 0, dp(8))
+                          setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() }
+                      })
+                  }
+                  fun choice(title: String, values: List<String>, selected: Int, save: (Int) -> Unit) {
+                      heading(title)
+                      val spinner = Spinner(this)
+                      spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, values)
+                      spinner.setSelection(selected.coerceIn(values.indices))
+                      spinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                          override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                          override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { save(position) }
+                      }
+                      root.addView(spinner)
+                  }
+                  fun slider(title: String, key: String, min: Int, max: Int, unit: String) {
+                      heading(title)
+                      val value = TextView(this).apply { setTextColor(muted); text = "${appearance.getInt(key, min)} $unit" }
+                      root.addView(value)
+                      root.addView(SeekBar(this).apply {
+                          this.max = max - min
+                          progress = (appearance.getInt(key, min) - min).coerceIn(0, this.max)
+                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                                  val n = min + progress; value.text = "$n $unit"; appearance.edit().putInt(key, n).apply()
+                              }
+                              override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                              override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                          })
+                      })
+                  }
+
                   root.addView(TextView(this).apply {
-                      text = "شخصی‌سازی پیامک من"
-                      textSize = 22f
-                      typeface = Typeface.DEFAULT_BOLD
-                      setTextColor(if (prefs.getBoolean("dark_mode", false)) Color.WHITE else Color.BLACK)
+                      text = "تنظیمات پیامک من"; textSize = 24f; typeface = Typeface.DEFAULT_BOLD; setTextColor(fg)
                   })
-                  label("اندازه متن پیام‌ها")
-                  val sizeValue = TextView(this).apply { text = "${prefs.getInt("text_size", 15)} sp"; setTextColor(Color.GRAY) }
-                  root.addView(sizeValue)
-                  root.addView(SeekBar(this).apply {
-                      max = 14
-                      progress = prefs.getInt("text_size", 15) - 12
-                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                          override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                              val size = progress + 12
-                              sizeValue.text = "$size sp"
-                              prefs.edit().putInt("text_size", size).apply()
-                          }
-                          override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                          override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                      })
-                  })
-                  label("نوع فونت")
-                  val font = Spinner(this)
-                  font.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("ساده", "سریف", "تک‌فاصله"))
-                  font.setSelection(when (prefs.getString("font", "sans")) { "serif" -> 1; "mono" -> 2; else -> 0 })
-                  font.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                      override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
-                      override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                          prefs.edit().putString("font", listOf("sans", "serif", "mono")[position]).apply()
-                      }
+                  section("اعلان‌ها و پاسخ سریع")
+                  toggle("فعال‌بودن اعلان پیامک", notifications, "notifications_enabled", true)
+                  toggle("نمایش متن پیام در اعلان", notifications, "preview", true)
+                  toggle("پاسخ مستقیم از نوتیفیکیشن", notifications, "inline_reply", true)
+                  toggle("نمایش دکمه کپی کد در اعلان", notifications, "copy_code_action", true)
+                  toggle("لرزش اعلان‌ها", notifications, "vibrate", true)
+
+                  section("ظاهر گفتگو")
+                  slider("اندازه متن پیام‌ها", "text_size", 12, 26, "sp")
+                  slider("گردی گوشه حباب‌ها", "bubble_radius", 4, 28, "dp")
+                  slider("فاصله عمودی پیام‌ها", "message_spacing", 2, 20, "dp")
+                  choice("نوع فونت متن", listOf("ساده", "سریف", "تک‌فاصله"), when (appearance.getString("font", "sans")) { "serif" -> 1; "mono" -> 2; else -> 0 }) {
+                      appearance.edit().putString("font", listOf("sans", "serif", "mono")[it]).apply()
                   }
-                  root.addView(font)
-                  label("گردی گوشه حباب پیام")
-                  val radiusValue = TextView(this).apply { text = "${prefs.getInt("bubble_radius", 14)} dp"; setTextColor(Color.GRAY) }
-                  root.addView(radiusValue)
-                  root.addView(SeekBar(this).apply {
-                      max = 24
-                      progress = prefs.getInt("bubble_radius", 14) - 4
-                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                          override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                              val radius = progress + 4
-                              radiusValue.text = "$radius dp"
-                              prefs.edit().putInt("bubble_radius", radius).apply()
-                          }
-                          override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                          override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                      })
-                  })
-                  label("رنگ پیام‌های ارسالی")
-                  val colors = listOf(0xFF2E7D32.toInt(), 0xFF1565C0.toInt(), 0xFF6A1B9A.toInt(), 0xFF00838F.toInt(), 0xFF424242.toInt())
-                  val colorNames = listOf("سبز", "آبی", "بنفش", "فیروزه‌ای", "ذغالی")
-                  val colorSpinner = Spinner(this)
-                  colorSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, colorNames)
-                  colorSpinner.setSelection(colors.indexOf(prefs.getInt("accent", colors[0])).coerceAtLeast(0))
-                  colorSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                      override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
-                      override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                          prefs.edit().putInt("accent", colors[position]).apply()
-                      }
+                  val colors = listOf(0xFF2E7D32.toInt(), 0xFF1565C0.toInt(), 0xFF6A1B9A.toInt(), 0xFF00838F.toInt(), 0xFF424242.toInt(), 0xFFAD1457.toInt())
+                  choice("رنگ پیام‌های ارسالی", listOf("سبز", "آبی", "بنفش", "فیروزه‌ای", "ذغالی", "صورتی"), colors.indexOf(appearance.getInt("accent", colors[0]))) {
+                      appearance.edit().putInt("accent", colors[it]).apply()
                   }
-                  root.addView(colorSpinner)
-                  val dark = Switch(this).apply {
-                      text = "حالت تاریک"
-                      textSize = 16f
-                      setTextColor(if (prefs.getBoolean("dark_mode", false)) Color.WHITE else Color.BLACK)
-                      isChecked = prefs.getBoolean("dark_mode", false)
-                      setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("dark_mode", checked).apply() }
+                  val incoming = listOf(0xFFE6E6E6.toInt(), 0xFFE3F2FD.toInt(), 0xFFF3E5F5.toInt(), 0xFFE8F5E9.toInt(), 0xFFFFF3E0.toInt())
+                  choice("رنگ پیام‌های دریافتی", listOf("خاکستری", "آبی روشن", "بنفش روشن", "سبز روشن", "کرم"), incoming.indexOf(appearance.getInt("incoming_accent", incoming[0]))) {
+                      appearance.edit().putInt("incoming_accent", incoming[it]).apply()
                   }
-                  root.addView(dark)
+                  toggle("حالت تاریک", appearance, "dark_mode", false)
+
+                  section("رفتار برنامه")
+                  toggle("تأیید پیش از حذف پیام", appearance, "confirm_delete", true)
+                  toggle("بازگشت با کشیدن صفحه به راست", appearance, "swipe_back", true)
+                  toggle("لرزش کوتاه هنگام کپی کد", appearance, "copy_vibrate", true)
+
                   root.addView(Button(this).apply {
-                      text = "ذخیره و بازگشت"
-                      setOnClickListener {
-                          Toast.makeText(this@SettingsActivity, "تنظیمات ذخیره شد؛ برای اعمال کامل، مکالمه را دوباره باز کنید", Toast.LENGTH_LONG).show()
-                          finish()
-                      }
+                      text = "بازگشت به گفتگوها"
+                      setOnClickListener { finish() }
                   })
-                  setContentView(root)
+                  val scroll = android.widget.ScrollView(this).apply { isFillViewport = true; addView(root) }
+                  setContentView(scroll)
               }
           }
           EOF
