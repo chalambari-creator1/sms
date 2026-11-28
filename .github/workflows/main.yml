@@ -300,11 +300,14 @@ jobs:
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
+          import android.net.Uri
           import android.provider.Telephony
 
           object Sender {
               // همیشه پیامک چندبخشی؛ هیچ‌وقت تبدیل به MMS نمی‌شود
-              fun send(ctx: Context, address: String, text: String): Boolean {
+              // خروجی: null یعنی موفق، در غیر این صورت متن خطا
+              fun send(ctx: Context, address: String, text: String): String? {
+                  var rowUri: Uri? = null
                   return try {
                       val threadId = Telephony.Threads.getOrCreateThreadId(ctx, address)
                       val values = ContentValues().apply {
@@ -316,12 +319,12 @@ jobs:
                           put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_OUTBOX)
                           put(Telephony.Sms.THREAD_ID, threadId)
                       }
-                      val uri = ctx.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
+                      rowUri = ctx.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
                       val sms = Utils.smsManager(ctx)
                       val parts = sms.divideMessage(text)
                       val sentIntent = Intent(ctx, SentReceiver::class.java)
                           .setAction("com.mohsenm.smsapp.SENT")
-                          .putExtra("uri", uri?.toString())
+                          .putExtra("uri", rowUri?.toString())
                       val pi = PendingIntent.getBroadcast(
                           ctx,
                           (System.currentTimeMillis() and 0xFFFFFF).toInt(),
@@ -331,9 +334,18 @@ jobs:
                       val sentList = ArrayList<PendingIntent>()
                       repeat(parts.size) { sentList.add(pi) }
                       sms.sendMultipartTextMessage(address, null, parts, sentList, null)
-                      true
+                      null
                   } catch (e: Exception) {
-                      false
+                      val u = rowUri
+                      if (u != null) {
+                          try {
+                              val v = ContentValues()
+                              v.put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_FAILED)
+                              ctx.contentResolver.update(u, v, null, null)
+                          } catch (x: Exception) {
+                          }
+                      }
+                      e.javaClass.simpleName + ": " + (e.message ?: "")
                   }
               }
           }
@@ -1121,11 +1133,23 @@ jobs:
                       ).show()
                       return
                   }
-                  if (Sender.send(this, address, text)) {
+                  if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(
+                          arrayOf(
+                              Manifest.permission.SEND_SMS,
+                              Manifest.permission.READ_SMS,
+                              Manifest.permission.RECEIVE_SMS
+                          ), 3
+                      )
+                      Toast.makeText(this, "مجوز ارسال پیامک را بدهید و دوباره بزنید", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val err = Sender.send(this, address, text)
+                  if (err == null) {
                       input.setText("")
                       handler.postDelayed(reload, 150)
                   } else {
-                      Toast.makeText(this, "ارسال ناموفق بود", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "ارسال ناموفق بود\n" + err, Toast.LENGTH_LONG).show()
                   }
               }
 
