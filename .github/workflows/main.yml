@@ -94,6 +94,7 @@ jobs:
               <uses-permission android:name="android.permission.RECEIVE_MMS" />
               <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH" />
               <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
@@ -769,6 +770,7 @@ jobs:
                   all.add(Manifest.permission.SEND_SMS)
                   all.add(Manifest.permission.RECEIVE_SMS)
                   all.add(Manifest.permission.READ_CONTACTS)
+                  all.add(Manifest.permission.READ_PHONE_STATE)
                   if (Build.VERSION.SDK_INT >= 33) all.add(Manifest.permission.POST_NOTIFICATIONS)
                   return all.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
               }
@@ -1133,10 +1135,13 @@ jobs:
                       ).show()
                       return
                   }
-                  if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                  if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED ||
+                          checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+                  ) {
                       requestPermissions(
                           arrayOf(
                               Manifest.permission.SEND_SMS,
+                              Manifest.permission.READ_PHONE_STATE,
                               Manifest.permission.READ_SMS,
                               Manifest.permission.RECEIVE_SMS
                           ), 3
