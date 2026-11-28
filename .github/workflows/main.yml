@@ -101,6 +101,13 @@ jobs:
           </vector>
           EOF
 
+          cat > $P/app/src/main/res/drawable/ic_call.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M6.62,10.79a15.05,15.05 0,0 0,6.59 6.59l2.2,-2.2a1,1 0,0 1,1.01,-0.24c1.12,0.37 2.33,0.57 3.58,0.57a1,1 0,0 1,1 1V20a1,1 0,0 1,-1 1C10.61,21 3,13.39 3,4a1,1 0,0 1,1 -1h3.5a1,1 0,0 1,1 1c0,1.25 0.2,2.46 0.57,3.58a1,1 0,0 1,-0.25 1.01z" />
+          </vector>
+          EOF
+
           cat > $P/app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -605,6 +612,7 @@ jobs:
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.ColorDrawable
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.os.Handler
@@ -633,6 +641,8 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.ListView
           import android.widget.TextView
+          import android.widget.Toast
+          import android.widget.ImageView
           import java.io.File
 
           class MainActivity : Activity() {
@@ -651,6 +661,9 @@ jobs:
               private var query = ""
               private var searching = false
               private var showingSearch = false
+              private val selectedThreads = LinkedHashSet<Long>()
+              private lateinit var selectionDeleteBtn: TextView
+              private lateinit var selectionCancelBtn: TextView
               private val reload = Runnable { load() }
               private val observer = object : ContentObserver(handler) {
                   override fun onChange(selfChange: Boolean) {
@@ -734,6 +747,26 @@ jobs:
                       setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
                   }
                   bar.addView(settingsBtn)
+                  selectionDeleteBtn = TextView(this).apply {
+                      text = "⌫"
+                      textSize = 23f
+                      setTextColor(0xFF222222.toInt())
+                      setPadding(dp(10), dp(4), dp(10), dp(4))
+                      visibility = View.GONE
+                      contentDescription = "حذف مکالمه‌های انتخاب‌شده"
+                      setOnClickListener { confirmDeleteSelected() }
+                  }
+                  selectionCancelBtn = TextView(this).apply {
+                      text = "✕"
+                      textSize = 21f
+                      setTextColor(0xFF222222.toInt())
+                      setPadding(dp(10), dp(4), dp(4), dp(4))
+                      visibility = View.GONE
+                      contentDescription = "لغو انتخاب مکالمه‌ها"
+                      setOnClickListener { clearSelection() }
+                  }
+                  bar.addView(selectionDeleteBtn)
+                  bar.addView(selectionCancelBtn)
                   root.addView(bar)
 
                   val tabs = LinearLayout(this).apply {
@@ -775,10 +808,18 @@ jobs:
                       dividerHeight = 1
                       adapter = this@MainActivity.adapter
                       setOnItemClickListener { _, _, pos, _ ->
-                          startActivity(
-                              Intent(this@MainActivity, ChatActivity::class.java)
-                                  .putExtra("address", items[pos].address)
-                          )
+                          if (selectedThreads.isNotEmpty()) {
+                              toggleThreadSelection(items[pos].threadId)
+                          } else {
+                              startActivity(
+                                  Intent(this@MainActivity, ChatActivity::class.java)
+                                      .putExtra("address", items[pos].address)
+                              )
+                          }
+                      }
+                      setOnItemLongClickListener { _, _, pos, _ ->
+                          toggleThreadSelection(items[pos].threadId)
+                          true
                       }
                   }
                   root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -926,6 +967,59 @@ jobs:
                       }
                       .setNegativeButton("لغو", null)
                       .show()
+              }
+
+              private fun toggleThreadSelection(threadId: Long) {
+                  if (!selectedThreads.add(threadId)) selectedThreads.remove(threadId)
+                  updateSelectionUi()
+              }
+
+              private fun updateSelectionUi() {
+                  val active = selectedThreads.isNotEmpty()
+                  titleTv.text = if (active) "${selectedThreads.size} مکالمه انتخاب‌شده" else "Messages"
+                  searchBtn.visibility = if (active) View.GONE else View.VISIBLE
+                  newBtn.visibility = if (active || searching) View.GONE else View.VISIBLE
+                  selectionDeleteBtn.visibility = if (active) View.VISIBLE else View.GONE
+                  selectionCancelBtn.visibility = if (active) View.VISIBLE else View.GONE
+                  adapter.notifyDataSetChanged()
+              }
+
+              private fun clearSelection() {
+                  selectedThreads.clear()
+                  updateSelectionUi()
+              }
+
+              private fun confirmDeleteSelected() {
+                  if (selectedThreads.isEmpty()) return
+                  if (!Utils.isDefault(this)) {
+                      Toast.makeText(this, "برای حذف مکالمه‌ها، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val ids = selectedThreads.toList()
+                  AlertDialog.Builder(this)
+                      .setTitle("حذف مکالمه‌ها")
+                      .setMessage("${ids.size} مکالمه و تمام پیام‌های داخل آن‌ها حذف شوند؟ این کار قابل بازگشت نیست.")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("حذف") { _, _ -> deleteThreads(ids) }
+                      .show()
+              }
+
+              private fun deleteThreads(ids: List<Long>) {
+                  Thread {
+                      var deleted = 0
+                      var failed = 0
+                      ids.forEach { id ->
+                          try {
+                              val uri = Uri.parse("content://mms-sms/conversations/$id")
+                              if (contentResolver.delete(uri, null, null) > 0) deleted++ else failed++
+                          } catch (e: Exception) { failed++ }
+                      }
+                      runOnUiThread {
+                          clearSelection()
+                          Toast.makeText(this, if (failed == 0) "$deleted مکالمه حذف شد" else "$deleted مکالمه حذف شد؛ $failed مورد ناموفق بود", Toast.LENGTH_LONG).show()
+                          load()
+                      }
+                  }.start()
               }
 
               private fun load() {
@@ -1084,8 +1178,17 @@ jobs:
                       snip.maxLines = if (showingSearch) 3 else 2
                       snip.text = c.snippet
                       date.text = Utils.fmtDate(c.date)
-                      unread.visibility = if (c.unread > 0) View.VISIBLE else View.INVISIBLE
-                      unread.text = c.unread.toString()
+                      val selected = selectedThreads.contains(c.threadId)
+                      row.setBackgroundColor(if (selected) 0xFFE8F1FF.toInt() else Color.WHITE)
+                      unread.visibility = if (selected || c.unread > 0) View.VISIBLE else View.INVISIBLE
+                      unread.text = if (selected) "✓" else c.unread.toString()
+                      if (selected) unread.background = android.graphics.drawable.GradientDrawable().apply {
+                          shape = android.graphics.drawable.GradientDrawable.OVAL
+                          setColor(0xFF2878D0.toInt())
+                      } else unread.background = android.graphics.drawable.GradientDrawable().apply {
+                          shape = android.graphics.drawable.GradientDrawable.OVAL
+                          setColor(0xFFE56B22.toInt())
+                      }
                       return row
                   }
               }
@@ -1137,6 +1240,7 @@ jobs:
           import android.widget.ListView
           import android.widget.TextView
           import android.widget.Toast
+          import android.widget.PopupMenu
 
           class ChatActivity : Activity() {
               private var address = ""
@@ -1232,6 +1336,16 @@ jobs:
                       setTypeface(null, Typeface.BOLD)
                   }
                   toolbar.addView(title, LinearLayout.LayoutParams(0, dp(48), 1f))
+                  val callContact = ImageView(this).apply {
+                      setImageResource(R.drawable.ic_call)
+                      setColorFilter(Color.BLACK)
+                      contentDescription = "تماس با مخاطب"
+                      isClickable = true
+                      isFocusable = true
+                      setPadding(dp(12), dp(12), dp(12), dp(12))
+                      setOnClickListener { callContactNumber() }
+                  }
+                  toolbar.addView(callContact, LinearLayout.LayoutParams(dp(48), dp(48)))
                   val addContact = TextView(this).apply {
                       text = "＋"
                       textSize = 25f
@@ -1249,7 +1363,19 @@ jobs:
                       gravity = Gravity.CENTER
                       setPadding(dp(12), dp(4), dp(12), dp(4))
                       contentDescription = "تنظیمات نمایش"
-                      setOnClickListener { startActivity(Intent(this@ChatActivity, SettingsActivity::class.java)) }
+                      setOnClickListener { view ->
+                          val menu = PopupMenu(this@ChatActivity, view)
+                          menu.menu.add(0, 1, 0, "تنظیمات نمایش")
+                          menu.menu.add(0, 2, 1, "حذف کل مکالمه")
+                          menu.setOnMenuItemClickListener { item ->
+                              when (item.itemId) {
+                                  1 -> startActivity(Intent(this@ChatActivity, SettingsActivity::class.java))
+                                  2 -> confirmDeleteConversation()
+                              }
+                              true
+                          }
+                          menu.show()
+                      }
                   }
                   toolbar.addView(settings)
                   root.addView(toolbar)
@@ -1429,6 +1555,38 @@ jobs:
                           .setPositiveButton("حذف") { _, _ -> performDelete() }
                           .show()
                   } else performDelete()
+              }
+
+              private fun confirmDeleteConversation() {
+                  if (!Utils.isDefault(this)) {
+                      Toast.makeText(this, "برای حذف مکالمه، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  android.app.AlertDialog.Builder(this)
+                      .setTitle("حذف کل مکالمه")
+                      .setMessage("تمام پیام‌های این گفتگو با ${Utils.contactName(this, address)} حذف شوند؟ این کار قابل بازگشت نیست.")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("حذف") { _, _ ->
+                          Thread {
+                              val count = try {
+                                  contentResolver.delete(Uri.parse("content://mms-sms/conversations/$threadId"), null, null)
+                              } catch (e: Exception) { 0 }
+                              runOnUiThread {
+                                  Toast.makeText(this, if (count > 0) "مکالمه حذف شد" else "حذف مکالمه انجام نشد", Toast.LENGTH_LONG).show()
+                                  if (count > 0) finish() else load()
+                              }
+                          }.start()
+                      }
+                      .show()
+              }
+
+              private fun callContactNumber() {
+                  try {
+                      val dialIntent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", address, null))
+                      startActivity(dialIntent)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "باز کردن شماره‌گیر ممکن نیست: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
               }
 
               private fun addNumberToContacts() {
