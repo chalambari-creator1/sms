@@ -568,6 +568,12 @@ jobs:
           import android.text.SpannableString
           import android.text.Spanned
           import android.text.style.StyleSpan
+          import android.text.style.BackgroundColorSpan
+          import android.text.style.ForegroundColorSpan
+          import android.text.style.ClickableSpan
+          import android.text.TextPaint
+          import android.text.method.LinkMovementMethod
+          import android.view.MotionEvent
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
@@ -1066,6 +1072,12 @@ jobs:
           import android.text.SpannableString
           import android.text.Spanned
           import android.text.style.StyleSpan
+          import android.text.style.BackgroundColorSpan
+          import android.text.style.ForegroundColorSpan
+          import android.text.style.ClickableSpan
+          import android.text.TextPaint
+          import android.text.method.LinkMovementMethod
+          import android.view.MotionEvent
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
@@ -1087,7 +1099,37 @@ jobs:
               private lateinit var counter: TextView
               private lateinit var send: View
               private var loading = false
+              private var edgeSwipeTracking = false
+              private var edgeSwipeStartX = 0f
+              private var edgeSwipeStartY = 0f
               private val reload = Runnable { load() }
+
+              // سوایپ از لبه چپ به راست برای بازگشت به فهرست گفتگوها
+              override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                  when (event.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          edgeSwipeTracking = event.x <= dp(28)
+                          if (edgeSwipeTracking) {
+                              edgeSwipeStartX = event.x
+                              edgeSwipeStartY = event.y
+                              return true
+                          }
+                      }
+                      MotionEvent.ACTION_MOVE -> if (edgeSwipeTracking) return true
+                      MotionEvent.ACTION_UP -> if (edgeSwipeTracking) {
+                          val dx = event.x - edgeSwipeStartX
+                          val dy = kotlin.math.abs(event.y - edgeSwipeStartY)
+                          edgeSwipeTracking = false
+                          if (dx >= dp(72) && dy < dp(110)) finish()
+                          return true
+                      }
+                      MotionEvent.ACTION_CANCEL -> if (edgeSwipeTracking) {
+                          edgeSwipeTracking = false
+                          return true
+                      }
+                  }
+                  return super.dispatchTouchEvent(event)
+              }
               private val observer = object : ContentObserver(handler) {
                   override fun onChange(selfChange: Boolean) {
                       handler.removeCallbacks(reload)
@@ -1355,15 +1397,41 @@ jobs:
 
                       val bubble = TextView(this@ChatActivity)
                       val styled = SpannableString(m.body)
-                      val numberPattern = Regex("(?<![\\p{L}])(?:[+]?\\d[\\d\\s-]{2,}\\d)(?![\\p{L}])")
-                      numberPattern.findAll(m.body).forEach { match ->
-                          val digits = match.value.count { it.isDigit() }
-                          if (digits >= 4) styled.setSpan(
-                              android.text.style.TypefaceSpan("monospace"),
-                              match.range.first, match.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                          )
+                      val normalizedBody = Utils.normalizeDigits(m.body)
+                      val highlighted = LinkedHashSet<IntRange>()
+                      // کد تأیید تشخیص‌داده‌شده، اولویت اصلی نمایش رنگی است.
+                      val detectedCode = if (outgoing) null else Utils.findCode(m.body)
+                      if (detectedCode != null) {
+                          val at = normalizedBody.indexOf(detectedCode)
+                          if (at >= 0) highlighted.add(at until (at + detectedCode.length))
+                      }
+                      // شماره کارت (۱۳ تا ۱۹ رقم) حتی با فاصله یا خط تیره شناسایی می‌شود.
+                          Regex("(?<![0-9])(?:[0-9][0-9 -]{11,25}[0-9])(?![0-9])")
+                          .findAll(normalizedBody).forEach { match ->
+                              if (match.value.count { it.isDigit() } in 13..19) highlighted.add(match.range)
+                          }
+                      highlighted.forEach { range ->
+                          val start = range.first
+                          val end = range.last + 1
+                          if (start >= 0 && end <= styled.length && start < end) {
+                              styled.setSpan(android.text.style.TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                              styled.setSpan(ForegroundColorSpan(0xFF1565C0.toInt()), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                              styled.setSpan(BackgroundColorSpan(0x223D8BFF), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                              styled.setSpan(object : ClickableSpan() {
+                                  override fun onClick(widget: View) {
+                                      val value = Utils.normalizeDigits(m.body.substring(start, end)).replace(Regex("[\\s-]"), "")
+                                      Utils.copy(this@ChatActivity, "code", value)
+                                      Toast.makeText(this@ChatActivity, "کد یا شماره کپی شد", Toast.LENGTH_SHORT).show()
+                                  }
+                                  override fun updateDrawState(ds: TextPaint) {
+                                      ds.color = 0xFF1565C0.toInt()
+                                      ds.isUnderlineText = false
+                                  }
+                              }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                          }
                       }
                       bubble.text = styled
+                      if (highlighted.isNotEmpty()) bubble.movementMethod = LinkMovementMethod.getInstance()
                       val prefs = getSharedPreferences("appearance", MODE_PRIVATE)
                       bubble.textSize = prefs.getInt("text_size", 15).toFloat()
                       bubble.typeface = when (prefs.getString("font", "sans")) {
@@ -1430,7 +1498,7 @@ jobs:
                           status = "ارسال نشد · " + status
                           color = Color.RED
                       }
-                      if (code != null) status = "لمس برای کپی کد " + code + " · " + status
+                      if (code != null) status = "کد آبی‌رنگ را لمس کنید تا کپی شود · " + status
                       meta.text = status
                       meta.setTextColor(color)
                       val mp = LinearLayout.LayoutParams(
