@@ -565,6 +565,9 @@ jobs:
           import android.text.InputType
           import android.text.TextUtils
           import android.text.TextWatcher
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.style.StyleSpan
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
@@ -605,32 +608,33 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  window.statusBarColor = 0xFF1B5E20.toInt()
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setBackgroundColor(Color.WHITE)
-                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      layoutDirection = View.LAYOUT_DIRECTION_LTR
                   }
 
                   val bar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
-                      setBackgroundColor(0xFF2E7D32.toInt())
+                      setBackgroundColor(Color.WHITE)
                       setPadding(dp(16), dp(8), dp(16), dp(8))
                       minimumHeight = dp(56)
                   }
                   titleTv = TextView(this).apply {
-                      text = "پیامک‌ها"
+                      text = "Messages"
                       textSize = 20f
-                      setTextColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
                       setTypeface(null, Typeface.BOLD)
                   }
                   searchEt = EditText(this).apply {
                       hint = "جستجو در پیام‌ها و مخاطبین"
                       textSize = 16f
-                      setTextColor(Color.WHITE)
-                      setHintTextColor(0xB3FFFFFF.toInt())
+                      setTextColor(Color.BLACK)
+                      setHintTextColor(0xFF888888.toInt())
                       background = null
                       setSingleLine(true)
                       imeOptions = EditorInfo.IME_ACTION_SEARCH
@@ -650,16 +654,16 @@ jobs:
                       })
                   }
                   searchBtn = TextView(this).apply {
-                      text = "🔍"
+                      text = "⌕"
                       textSize = 18f
-                      setTextColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
                       setPadding(dp(10), dp(4), dp(10), dp(4))
                       setOnClickListener { toggleSearch(!searching) }
                   }
                   newBtn = TextView(this).apply {
-                      text = "＋ پیام جدید"
+                      text = "＋"
                       textSize = 15f
-                      setTextColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
                       setPadding(dp(8), dp(4), dp(8), dp(4))
                       setOnClickListener { newMessage() }
                   }
@@ -668,20 +672,44 @@ jobs:
                   bar.addView(searchBtn)
                   bar.addView(newBtn)
                   val settingsBtn = TextView(this).apply {
-                      text = "⚙"
+                      text = "⋮"
                       textSize = 22f
-                      setTextColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
                       setPadding(dp(8), dp(4), dp(4), dp(4))
                       setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
                   }
                   bar.addView(settingsBtn)
                   root.addView(bar)
 
+                  val tabs = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(20), dp(8), dp(20), dp(8))
+                      setBackgroundColor(Color.WHITE)
+                  }
+                  val inboxTab = TextView(this).apply {
+                      text = "Inbox"
+                      textSize = 16f
+                      setTextColor(Color.BLACK)
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(0, dp(8), 0, dp(8))
+                  }
+                  val addTab = TextView(this).apply {
+                      text = "＋"
+                      textSize = 28f
+                      setTextColor(0xFF888888.toInt())
+                      setPadding(dp(28), 0, dp(8), 0)
+                      setOnClickListener { newMessage() }
+                  }
+                  tabs.addView(inboxTab)
+                  tabs.addView(addTab)
+                  root.addView(tabs)
+
                   banner = TextView(this).apply {
                       text = "برای ارسال و دریافت پیامک، این برنامه را «پیامک پیش‌فرض» کنید (لمس کنید)"
                       textSize = 14f
                       setTextColor(Color.BLACK)
-                      setBackgroundColor(0xFFFFE082.toInt())
+                      setBackgroundColor(0xFFF3F3F3.toInt())
                       setPadding(dp(16), dp(12), dp(16), dp(12))
                       setOnClickListener { requestDefault() }
                   }
@@ -750,7 +778,7 @@ jobs:
                       searchEt.visibility = View.GONE
                       titleTv.visibility = View.VISIBLE
                       newBtn.visibility = View.VISIBLE
-                      searchBtn.text = "🔍"
+                      searchBtn.text = "⌕"
                       hideKeyboard()
                   }
               }
@@ -927,21 +955,58 @@ jobs:
 
               private fun makeRow(): LinearLayout {
                   val row = LinearLayout(this)
-                  row.orientation = LinearLayout.VERTICAL
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.gravity = Gravity.CENTER_VERTICAL
                   row.setPadding(dp(16), dp(12), dp(16), dp(12))
-                  val name = TextView(this)
-                  name.textSize = 16f
-                  name.setTextColor(Color.BLACK)
-                  val snip = TextView(this)
-                  snip.textSize = 14f
-                  snip.setTextColor(Color.DKGRAY)
-                  snip.ellipsize = TextUtils.TruncateAt.END
-                  val date = TextView(this)
-                  date.textSize = 12f
-                  date.setTextColor(Color.GRAY)
-                  row.addView(name)
-                  row.addView(snip)
-                  row.addView(date)
+                  val avatar = TextView(this).apply {
+                      text = "●"
+                      textSize = 26f
+                      gravity = Gravity.CENTER
+                      setTextColor(0xFFAAAAAA.toInt())
+                      background = android.graphics.drawable.GradientDrawable().apply {
+                          shape = android.graphics.drawable.GradientDrawable.OVAL
+                          setColor(0xFFF0F0F0.toInt())
+                      }
+                  }
+                  row.addView(avatar, LinearLayout.LayoutParams(dp(54), dp(54)))
+                  val content = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), 0, dp(8), 0)
+                  }
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val name = TextView(this).apply {
+                      textSize = 16f
+                      setTextColor(Color.BLACK)
+                  }
+                  val date = TextView(this).apply {
+                      textSize = 12f
+                      setTextColor(0xFF888888.toInt())
+                      gravity = Gravity.END
+                  }
+                  top.addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  top.addView(date)
+                  val snip = TextView(this).apply {
+                      textSize = 14f
+                      setTextColor(0xFF888888.toInt())
+                      ellipsize = TextUtils.TruncateAt.END
+                      maxLines = 2
+                  }
+                  content.addView(top)
+                  content.addView(snip)
+                  row.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val unread = TextView(this).apply {
+                      textSize = 11f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      background = android.graphics.drawable.GradientDrawable().apply {
+                          shape = android.graphics.drawable.GradientDrawable.OVAL
+                          setColor(0xFFE56B22.toInt())
+                      }
+                  }
+                  row.addView(unread, LinearLayout.LayoutParams(dp(28), dp(28)))
                   return row
               }
 
@@ -953,15 +1018,19 @@ jobs:
                   override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
                       val row = (convertView as? LinearLayout) ?: makeRow()
                       val c = items[position]
-                      val name = row.getChildAt(0) as TextView
-                      val snip = row.getChildAt(1) as TextView
-                      val date = row.getChildAt(2) as TextView
-                      name.text = if (c.unread > 0)
-                          c.name + String.format(Utils.fa, "  (%d)", c.unread) else c.name
+                      val content = row.getChildAt(1) as LinearLayout
+                      val top = content.getChildAt(0) as LinearLayout
+                      val name = top.getChildAt(0) as TextView
+                      val date = top.getChildAt(1) as TextView
+                      val snip = content.getChildAt(1) as TextView
+                      val unread = row.getChildAt(2) as TextView
+                      name.text = c.name
                       name.setTypeface(null, if (c.unread > 0) Typeface.BOLD else Typeface.NORMAL)
-                      snip.maxLines = if (showingSearch) 3 else 1
+                      snip.maxLines = if (showingSearch) 3 else 2
                       snip.text = c.snippet
                       date.text = Utils.fmtDate(c.date)
+                      unread.visibility = if (c.unread > 0) View.VISIBLE else View.INVISIBLE
+                      unread.text = c.unread.toString()
                       return row
                   }
               }
@@ -994,6 +1063,9 @@ jobs:
           import android.text.Editable
           import android.text.InputType
           import android.text.TextWatcher
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.style.StyleSpan
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
@@ -1042,31 +1114,32 @@ jobs:
                   } catch (e: Exception) {
                       -1L
                   }
-                  window.statusBarColor = 0xFF1B5E20.toInt()
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setBackgroundColor(if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("dark_mode", false)) 0xFF181818.toInt() else Color.WHITE)
-                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      layoutDirection = View.LAYOUT_DIRECTION_LTR
                   }
 
                   val toolbar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
-                      setBackgroundColor(0xFF2E7D32.toInt())
+                      setBackgroundColor(Color.WHITE)
                       setPadding(dp(16), dp(6), dp(12), dp(6))
                   }
                   val title = TextView(this).apply {
                       text = Utils.contactName(this@ChatActivity, address)
                       textSize = 18f
-                      setTextColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
                       setTypeface(null, Typeface.BOLD)
                   }
                   toolbar.addView(title, LinearLayout.LayoutParams(0, dp(48), 1f))
                   val settings = TextView(this).apply {
-                      text = "⚙"
+                      text = "⋮"
                       textSize = 24f
-                      setTextColor(Color.WHITE)
+                      setTextColor(Color.BLACK)
                       gravity = Gravity.CENTER
                       setPadding(dp(12), dp(4), dp(12), dp(4))
                       contentDescription = "تنظیمات نمایش"
@@ -1080,7 +1153,7 @@ jobs:
                       dividerHeight = 0
                       adapter = this@ChatActivity.adapter
                       isStackFromBottom = true
-                      setBackgroundColor(0xFFFAFAFA.toInt())
+                      setBackgroundColor(0xFFFFFFFF.toInt())
                   }
                   root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
@@ -1281,12 +1354,20 @@ jobs:
                       wrap.setPadding(dp(8), dp(3), dp(8), dp(3))
 
                       val bubble = TextView(this@ChatActivity)
-                      bubble.text = m.body
+                      val styled = SpannableString(m.body)
+                      val numberPattern = Regex("(?<![\\p{L}])(?:[+]?\\d[\\d\\s-]{2,}\\d)(?![\\p{L}])")
+                      numberPattern.findAll(m.body).forEach { match ->
+                          val digits = match.value.count { it.isDigit() }
+                          if (digits >= 4) styled.setSpan(
+                              android.text.style.TypefaceSpan("monospace"),
+                              match.range.first, match.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                          )
+                      }
+                      bubble.text = styled
                       val prefs = getSharedPreferences("appearance", MODE_PRIVATE)
                       bubble.textSize = prefs.getInt("text_size", 15).toFloat()
                       bubble.typeface = when (prefs.getString("font", "sans")) {
                           "serif" -> Typeface.SERIF
-                          "mono" -> Typeface.MONOSPACE
                           else -> Typeface.DEFAULT
                       }
                       val dark = prefs.getBoolean("dark_mode", false)
@@ -1299,14 +1380,8 @@ jobs:
                       bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
                       bubble.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
                       bubble.maxWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
-                      bubble.setOnClickListener {
-                          if (code != null) {
-                              Utils.copy(this@ChatActivity, "code", code)
-                              Toast.makeText(this@ChatActivity, "کد کپی شد", Toast.LENGTH_SHORT).show()
-                          }
-                      }
-                      bubble.setOnLongClickListener {
-                          val options = arrayOf("کپی متن پیام", "کپی کد تأیید", "کپی همه پیام‌های گفتگو", "حذف این پیام")
+                      val openMessageMenu = {
+                          val options = arrayOf("کپی متن پیام", "کپی کد / شماره", "کپی همه پیام‌های گفتگو", "حذف این پیام")
                           android.app.AlertDialog.Builder(this@ChatActivity)
                               .setTitle("مدیریت پیام")
                               .setItems(options) { _, which ->
@@ -1316,7 +1391,7 @@ jobs:
                                           Toast.makeText(this@ChatActivity, "متن پیام کپی شد", Toast.LENGTH_SHORT).show()
                                       }
                                       1 -> {
-                                          val found = Utils.findCode(m.body)
+                                          val found = Utils.findCode(m.body) ?: Regex("(?<!\\d)(?:\\d[\\s-]?){8,19}\\d(?!\\d)").find(m.body)?.value?.replace(Regex("[\\s-]"), "")
                                           if (found != null) {
                                               Utils.copy(this@ChatActivity, "code", found)
                                               Toast.makeText(this@ChatActivity, "کد $found کپی شد", Toast.LENGTH_SHORT).show()
@@ -1332,6 +1407,10 @@ jobs:
                                       3 -> deleteMessage(m)
                                   }
                               }.show()
+                      }
+                      bubble.setOnClickListener { openMessageMenu() }
+                      bubble.setOnLongClickListener {
+                          openMessageMenu()
                           true
                       }
                       val bp = LinearLayout.LayoutParams(
@@ -1424,7 +1503,7 @@ jobs:
                   super.onCreate(savedInstanceState)
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      layoutDirection = View.LAYOUT_DIRECTION_LTR
                       setPadding(dp(20), dp(16), dp(20), dp(20))
                       setBackgroundColor(if (prefs.getBoolean("dark_mode", false)) 0xFF181818.toInt() else Color.WHITE)
                   }
