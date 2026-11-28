@@ -204,8 +204,17 @@ jobs:
 
               fun fmtDate(ms: Long): String = synchronized(dateFmt) { dateFmt.format(Date(ms)) }
 
-              fun isDefault(ctx: Context): Boolean =
-                  Telephony.Sms.getDefaultSmsPackage(ctx) == ctx.packageName
+              fun isDefault(ctx: Context): Boolean {
+                  if (Telephony.Sms.getDefaultSmsPackage(ctx) == ctx.packageName) return true
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      try {
+                          val rm = ctx.getSystemService(android.app.role.RoleManager::class.java)
+                          if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_SMS)) return true
+                      } catch (e: Exception) {
+                      }
+                  }
+                  return false
+              }
 
               fun contactName(ctx: Context, number: String): String {
                   names[number]?.let { return it }
@@ -236,7 +245,7 @@ jobs:
                   return String.format(fa, "%d پیامک · %d کاراکتر تا بخش بعدی", r[0], r[2])
               }
 
-              private fun normalizeDigits(s: String): String {
+              fun normalizeDigits(s: String): String {
                   val persian = "۰۱۲۳۴۵۶۷۸۹"
                   val arabic = "٠١٢٣٤٥٦٧٨٩"
                   val sb = StringBuilder()
@@ -250,6 +259,15 @@ jobs:
 
               fun findCode(text: String): String? =
                   Regex("(?<!\\d)\\d{4,8}(?!\\d)").find(normalizeDigits(text))?.value
+
+              // یکسان‌سازی برای جستجو: ی/ک عربی، ارقام، نیم‌فاصله، حروف کوچک
+              fun normalize(s: String): String =
+                  normalizeDigits(s)
+                      .replace('\u064A', '\u06CC')
+                      .replace('\u0649', '\u06CC')
+                      .replace('\u0643', '\u06A9')
+                      .replace("\u200c", "")
+                      .lowercase()
 
               fun copy(ctx: Context, label: String, text: String) {
                   val cm = ctx.getSystemService(ClipboardManager::class.java)
@@ -469,11 +487,15 @@ jobs:
           import android.os.Handler
           import android.os.Looper
           import android.provider.Telephony
+          import android.text.Editable
           import android.text.InputType
           import android.text.TextUtils
+          import android.text.TextWatcher
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
           import android.widget.BaseAdapter
           import android.widget.EditText
           import android.widget.LinearLayout
@@ -485,9 +507,17 @@ jobs:
               private val handler = Handler(Looper.getMainLooper())
               private lateinit var banner: TextView
               private lateinit var list: ListView
+              private lateinit var emptyTv: TextView
+              private lateinit var titleTv: TextView
+              private lateinit var newBtn: TextView
+              private lateinit var searchBtn: TextView
+              private lateinit var searchEt: EditText
               private val adapter = ConvAdapter()
               private var askedPerms = false
-              private var loading = false
+              private var loadSeq = 0
+              private var query = ""
+              private var searching = false
+              private var showingSearch = false
               private val reload = Runnable { load() }
               private val observer = object : ContentObserver(handler) {
                   override fun onChange(selfChange: Boolean) {
@@ -512,22 +542,55 @@ jobs:
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
                       setBackgroundColor(0xFF2E7D32.toInt())
-                      setPadding(dp(16), dp(14), dp(16), dp(14))
+                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                      minimumHeight = dp(56)
                   }
-                  val title = TextView(this).apply {
+                  titleTv = TextView(this).apply {
                       text = "پیامک‌ها"
                       textSize = 20f
                       setTextColor(Color.WHITE)
                       setTypeface(null, Typeface.BOLD)
                   }
-                  val newBtn = TextView(this).apply {
+                  searchEt = EditText(this).apply {
+                      hint = "جستجو در پیام‌ها و مخاطبین"
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(0xB3FFFFFF.toInt())
+                      background = null
+                      setSingleLine(true)
+                      imeOptions = EditorInfo.IME_ACTION_SEARCH
+                      visibility = View.GONE
+                      setOnEditorActionListener { _, _, _ ->
+                          hideKeyboard()
+                          true
+                      }
+                      addTextChangedListener(object : TextWatcher {
+                          override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                          override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                          override fun afterTextChanged(s: Editable?) {
+                              query = s?.toString()?.trim() ?: ""
+                              this@MainActivity.handler.removeCallbacks(reload)
+                              this@MainActivity.handler.postDelayed(reload, 250)
+                          }
+                      })
+                  }
+                  searchBtn = TextView(this).apply {
+                      text = "🔍"
+                      textSize = 18f
+                      setTextColor(Color.WHITE)
+                      setPadding(dp(10), dp(4), dp(10), dp(4))
+                      setOnClickListener { toggleSearch(!searching) }
+                  }
+                  newBtn = TextView(this).apply {
                       text = "＋ پیام جدید"
                       textSize = 15f
                       setTextColor(Color.WHITE)
                       setPadding(dp(8), dp(4), dp(8), dp(4))
                       setOnClickListener { newMessage() }
                   }
-                  bar.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  bar.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  bar.addView(searchEt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  bar.addView(searchBtn)
                   bar.addView(newBtn)
                   root.addView(bar)
 
@@ -554,16 +617,45 @@ jobs:
                   }
                   root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-                  val empty = TextView(this).apply {
+                  emptyTv = TextView(this).apply {
                       text = "پیامی وجود ندارد"
                       gravity = Gravity.CENTER
                       setTextColor(Color.GRAY)
                       visibility = View.GONE
                   }
-                  root.addView(empty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-                  list.emptyView = empty
+                  root.addView(emptyTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  list.emptyView = emptyTv
 
                   setContentView(root)
+              }
+
+              private fun hideKeyboard() {
+                  getSystemService(InputMethodManager::class.java)
+                      .hideSoftInputFromWindow(searchEt.windowToken, 0)
+              }
+
+              private fun toggleSearch(on: Boolean) {
+                  searching = on
+                  if (on) {
+                      titleTv.visibility = View.GONE
+                      newBtn.visibility = View.GONE
+                      searchEt.visibility = View.VISIBLE
+                      searchBtn.text = "✕"
+                      searchEt.requestFocus()
+                      getSystemService(InputMethodManager::class.java).showSoftInput(searchEt, 0)
+                  } else {
+                      searchEt.setText("")
+                      searchEt.visibility = View.GONE
+                      titleTv.visibility = View.VISIBLE
+                      newBtn.visibility = View.VISIBLE
+                      searchBtn.text = "🔍"
+                      hideKeyboard()
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (searching) toggleSearch(false) else super.onBackPressed()
               }
 
               override fun onResume() {
@@ -651,20 +743,23 @@ jobs:
               }
 
               private fun load() {
-                  if (loading) return
                   if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) return
-                  loading = true
+                  val seq = ++loadSeq
+                  val q = query
                   Thread {
                       val res: List<Conv> = try {
-                          queryConversations()
+                          if (q.isEmpty()) queryConversations() else querySearch(q)
                       } catch (e: Exception) {
                           emptyList()
                       }
                       runOnUiThread {
-                          loading = false
-                          items.clear()
-                          items.addAll(res)
-                          adapter.notifyDataSetChanged()
+                          if (seq == loadSeq) {
+                              showingSearch = q.isNotEmpty()
+                              items.clear()
+                              items.addAll(res)
+                              emptyTv.text = if (q.isEmpty()) "پیامی وجود ندارد" else "نتیجه‌ای پیدا نشد"
+                              adapter.notifyDataSetChanged()
+                          }
                       }
                   }.start()
               }
@@ -698,6 +793,35 @@ jobs:
                   return map.values.toList()
               }
 
+              // جستجو در متن پیام‌ها، اسم مخاطب و شماره
+              private fun querySearch(q: String): List<Conv> {
+                  val nq = Utils.normalize(q)
+                  val out = ArrayList<Conv>()
+                  val seenByName = HashSet<Long>()
+                  val c = contentResolver.query(
+                      Telephony.Sms.CONTENT_URI,
+                      arrayOf(
+                          Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS,
+                          Telephony.Sms.BODY, Telephony.Sms.DATE
+                      ),
+                      null, null, "date DESC"
+                  ) ?: return out
+                  c.use {
+                      while (out.size < 300 && it.moveToNext()) {
+                          val tid = it.getLong(0)
+                          val addr = it.getString(1) ?: ""
+                          val body = it.getString(2) ?: ""
+                          val name = Utils.contactName(this, addr)
+                          val bodyHit = Utils.normalize(body).contains(nq)
+                          val nameHit = Utils.normalize(name).contains(nq) || Utils.normalize(addr).contains(nq)
+                          if (bodyHit || (nameHit && seenByName.add(tid))) {
+                              out.add(Conv(tid, addr, name, body, it.getLong(3), 0))
+                          }
+                      }
+                  }
+                  return out
+              }
+
               private fun makeRow(): LinearLayout {
                   val row = LinearLayout(this)
                   row.orientation = LinearLayout.VERTICAL
@@ -708,7 +832,6 @@ jobs:
                   val snip = TextView(this)
                   snip.textSize = 14f
                   snip.setTextColor(Color.DKGRAY)
-                  snip.maxLines = 1
                   snip.ellipsize = TextUtils.TruncateAt.END
                   val date = TextView(this)
                   date.textSize = 12f
@@ -733,6 +856,7 @@ jobs:
                       name.text = if (c.unread > 0)
                           c.name + String.format(Utils.fa, "  (%d)", c.unread) else c.name
                       name.setTypeface(null, if (c.unread > 0) Typeface.BOLD else Typeface.NORMAL)
+                      snip.maxLines = if (showingSearch) 3 else 1
                       snip.text = c.snippet
                       date.text = Utils.fmtDate(c.date)
                       return row
@@ -748,10 +872,14 @@ jobs:
           import android.app.Activity
           import android.app.NotificationManager
           import android.content.ContentValues
+          import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.database.ContentObserver
+          import android.graphics.Canvas
           import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
           import android.graphics.Typeface
           import android.graphics.drawable.ColorDrawable
           import android.graphics.drawable.GradientDrawable
@@ -782,6 +910,7 @@ jobs:
               private lateinit var list: ListView
               private lateinit var input: EditText
               private lateinit var counter: TextView
+              private lateinit var send: View
               private var loading = false
               private val reload = Runnable { load() }
               private val observer = object : ContentObserver(handler) {
@@ -870,19 +999,19 @@ jobs:
                               val t = s?.toString() ?: ""
                               counter.text = Utils.counter(t)
                               counter.visibility = if (t.isEmpty()) View.GONE else View.VISIBLE
+                              send.alpha = if (t.isBlank()) 0.45f else 1f
                           }
                       })
                   }
-                  val send = TextView(this).apply {
-                      text = "ارسال"
-                      textSize = 16f
-                      setTypeface(null, Typeface.BOLD)
-                      setTextColor(0xFF2E7D32.toInt())
-                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                  send = SendIcon(this).apply {
+                      alpha = 0.45f
+                      contentDescription = "ارسال"
                       setOnClickListener { doSend() }
                   }
                   bottom.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                  bottom.addView(send)
+                  val sp = LinearLayout.LayoutParams(dp(44), dp(44))
+                  sp.marginStart = dp(8)
+                  bottom.addView(send, sp)
                   root.addView(bottom)
 
                   setContentView(root)
@@ -1046,6 +1175,36 @@ jobs:
                       wrap.addView(meta, mp)
                       return wrap
                   }
+              }
+          }
+
+          // دکمه ارسال: دایره سبز با فلش رو به بالا (مثل تلگرام)
+          class SendIcon(ctx: Context) : View(ctx) {
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val path = Path()
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  paint.style = Paint.Style.FILL
+                  paint.color = 0xFF2E7D32.toInt()
+                  canvas.drawCircle(cx, cy, minOf(w, h) / 2f, paint)
+
+                  val s = minOf(w, h) * 0.5f
+                  paint.style = Paint.Style.STROKE
+                  paint.color = Color.WHITE
+                  paint.strokeWidth = s * 0.16f
+                  paint.strokeCap = Paint.Cap.ROUND
+                  paint.strokeJoin = Paint.Join.ROUND
+                  path.reset()
+                  path.moveTo(cx, cy + s * 0.5f)
+                  path.lineTo(cx, cy - s * 0.5f)
+                  path.moveTo(cx - s * 0.45f, cy - s * 0.05f)
+                  path.lineTo(cx, cy - s * 0.5f)
+                  path.lineTo(cx + s * 0.45f, cy - s * 0.05f)
+                  canvas.drawPath(path, paint)
               }
           }
           EOF
