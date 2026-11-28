@@ -1,4 +1,4 @@
-name: Build SMS App
+name: Build SMS Appy
 
 on:
   workflow_dispatch:
