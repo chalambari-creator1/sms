@@ -1066,6 +1066,7 @@ jobs:
           import android.os.Handler
           import android.os.Looper
           import android.provider.Telephony
+          import android.provider.ContactsContract
           import android.text.Editable
           import android.text.InputType
           import android.text.TextWatcher
@@ -1099,33 +1100,34 @@ jobs:
               private lateinit var counter: TextView
               private lateinit var send: View
               private var loading = false
-              private var edgeSwipeTracking = false
-              private var edgeSwipeStartX = 0f
-              private var edgeSwipeStartY = 0f
+              private var backSwipeTracking = false
+              private var backSwipeStartX = 0f
+              private var backSwipeStartY = 0f
+              private var backSwipeTriggered = false
               private val reload = Runnable { load() }
 
-              // سوایپ از لبه چپ به راست برای بازگشت به فهرست گفتگوها
+              // سوایپ افقی از هر نقطه صفحه (نه فقط لبه) برای بازگشت، مشابه تلگرام
               override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                   when (event.actionMasked) {
                       MotionEvent.ACTION_DOWN -> {
-                          edgeSwipeTracking = event.x <= dp(28)
-                          if (edgeSwipeTracking) {
-                              edgeSwipeStartX = event.x
-                              edgeSwipeStartY = event.y
+                          backSwipeTracking = true
+                          backSwipeTriggered = false
+                          backSwipeStartX = event.x
+                          backSwipeStartY = event.y
+                      }
+                      MotionEvent.ACTION_MOVE -> if (backSwipeTracking && !backSwipeTriggered) {
+                          val dx = event.x - backSwipeStartX
+                          val dy = kotlin.math.abs(event.y - backSwipeStartY)
+                          if (dx > dp(56) && dx > dy * 1.25f) {
+                              backSwipeTriggered = true
+                              backSwipeTracking = false
+                              finish()
                               return true
                           }
                       }
-                      MotionEvent.ACTION_MOVE -> if (edgeSwipeTracking) return true
-                      MotionEvent.ACTION_UP -> if (edgeSwipeTracking) {
-                          val dx = event.x - edgeSwipeStartX
-                          val dy = kotlin.math.abs(event.y - edgeSwipeStartY)
-                          edgeSwipeTracking = false
-                          if (dx >= dp(72) && dy < dp(110)) finish()
-                          return true
-                      }
-                      MotionEvent.ACTION_CANCEL -> if (edgeSwipeTracking) {
-                          edgeSwipeTracking = false
-                          return true
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          backSwipeTracking = false
+                          backSwipeTriggered = false
                       }
                   }
                   return super.dispatchTouchEvent(event)
@@ -1178,6 +1180,16 @@ jobs:
                       setTypeface(null, Typeface.BOLD)
                   }
                   toolbar.addView(title, LinearLayout.LayoutParams(0, dp(48), 1f))
+                  val addContact = TextView(this).apply {
+                      text = "＋"
+                      textSize = 25f
+                      setTextColor(Color.BLACK)
+                      gravity = Gravity.CENTER
+                      setPadding(dp(10), dp(4), dp(10), dp(4))
+                      contentDescription = "افزودن شماره به مخاطبان"
+                      setOnClickListener { addNumberToContacts() }
+                  }
+                  toolbar.addView(addContact)
                   val settings = TextView(this).apply {
                       text = "⋮"
                       textSize = 24f
@@ -1363,6 +1375,18 @@ jobs:
                       }.show()
               }
 
+              private fun addNumberToContacts() {
+                  try {
+                      val i = Intent(Intent.ACTION_INSERT_OR_EDIT).apply {
+                          type = ContactsContract.Contacts.CONTENT_ITEM_TYPE
+                          putExtra(ContactsContract.Intents.Insert.PHONE, address)
+                      }
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "باز کردن مخاطبان ممکن نیست: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
+              }
+
               private fun queryMsgs(): List<Msg> {
                   val out = ArrayList<Msg>()
                   contentResolver.query(
@@ -1476,7 +1500,26 @@ jobs:
                                   }
                               }.show()
                       }
-                      bubble.setOnClickListener { openMessageMenu() }
+                      // لمس کد فقط همان کد را کپی می‌کند؛ لمس سایر بخش‌های پیام منو را باز می‌کند.
+                      bubble.setOnTouchListener { _, event ->
+                          if (event.actionMasked == MotionEvent.ACTION_UP) {
+                              val textLayout = bubble.layout
+                              var tappedCode = false
+                              if (textLayout != null && styled.isNotEmpty()) {
+                                  val y = (event.y - bubble.totalPaddingTop + bubble.scrollY).toInt()
+                                      .coerceIn(0, (textLayout.height - 1).coerceAtLeast(0))
+                                  val line = textLayout.getLineForVertical(y)
+                                  val x = event.x - bubble.totalPaddingLeft + bubble.scrollX
+                                  val offset = textLayout.getOffsetForHorizontal(line, x)
+                                      .coerceIn(0, styled.length - 1)
+                                  tappedCode = styled.getSpans(offset, (offset + 1).coerceAtMost(styled.length), ClickableSpan::class.java).isNotEmpty()
+                              }
+                              if (!tappedCode) {
+                                  openMessageMenu()
+                                  true
+                              } else false
+                          } else false
+                      }
                       bubble.setOnLongClickListener {
                           openMessageMenu()
                           true
