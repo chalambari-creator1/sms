@@ -112,6 +112,10 @@ jobs:
                   </activity>
 
                   <activity
+                      android:name=".SettingsActivity"
+                      android:exported="false" />
+
+                  <activity
                       android:name=".ChatActivity"
                       android:exported="true"
                       android:windowSoftInputMode="adjustResize">
@@ -270,8 +274,28 @@ jobs:
                   return sb.toString()
               }
 
-              fun findCode(text: String): String? =
-                  Regex("(?<!\\d)\\d{4,8}(?!\\d)").find(normalizeDigits(text))?.value
+              fun findCode(text: String): String? {
+                  val normalized = normalizeDigits(text)
+                  val n = normalize(text)
+                  val candidates = Regex("(?<![0-9])[0-9]{4,8}(?![0-9])")
+                      .findAll(normalized).map { it.value }.distinct().toList()
+                  if (candidates.isEmpty()) return null
+                  val contextual = Regex(
+                      "(?:کد|رمز|otp|verification|verify|تایید|تأیید|ورود|یکبار مصرف|one.?time).{0,35}?([0-9]{4,8})",
+                      RegexOption.IGNORE_CASE
+                  ).find(n)?.groupValues?.getOrNull(1)
+                  if (contextual != null && candidates.contains(contextual)) return contextual
+                  if (candidates.size != 1) return null
+                  val code = candidates[0]
+                  val index = normalized.indexOf(code)
+                  val before = normalized.substring(maxOf(0, index - 8), index)
+                  val after = normalized.substring(index + code.length, minOf(normalized.length, index + code.length + 8))
+                  if (Regex("[/.:_-]\\s*$").containsMatchIn(before) ||
+                      Regex("^\\s*[/.:_-]").containsMatchIn(after)) return null
+                  if (code.length == 4 && code.toIntOrNull()?.let { it in 1300..1500 } == true) return null
+                  if (Regex("(مبلغ|تومان|ریال|قیمت|شماره|تاریخ|فاکتور)").containsMatchIn(n)) return null
+                  return code
+              }
 
               // یکسان‌سازی برای جستجو: ی/ک عربی، ارقام، نیم‌فاصله، حروف کوچک
               fun normalize(s: String): String =
@@ -643,6 +667,14 @@ jobs:
                   bar.addView(searchEt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                   bar.addView(searchBtn)
                   bar.addView(newBtn)
+                  val settingsBtn = TextView(this).apply {
+                      text = "⚙"
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                      setPadding(dp(8), dp(4), dp(4), dp(4))
+                      setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+                  }
+                  bar.addView(settingsBtn)
                   root.addView(bar)
 
                   banner = TextView(this).apply {
@@ -1014,19 +1046,34 @@ jobs:
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.WHITE)
+                      setBackgroundColor(if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("dark_mode", false)) 0xFF181818.toInt() else Color.WHITE)
                       layoutDirection = View.LAYOUT_DIRECTION_RTL
                   }
 
+                  val toolbar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(0xFF2E7D32.toInt())
+                      setPadding(dp(16), dp(6), dp(12), dp(6))
+                  }
                   val title = TextView(this).apply {
                       text = Utils.contactName(this@ChatActivity, address)
                       textSize = 18f
                       setTextColor(Color.WHITE)
                       setTypeface(null, Typeface.BOLD)
-                      setBackgroundColor(0xFF2E7D32.toInt())
-                      setPadding(dp(16), dp(14), dp(16), dp(14))
                   }
-                  root.addView(title)
+                  toolbar.addView(title, LinearLayout.LayoutParams(0, dp(48), 1f))
+                  val settings = TextView(this).apply {
+                      text = "⚙"
+                      textSize = 24f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      setPadding(dp(12), dp(4), dp(12), dp(4))
+                      contentDescription = "تنظیمات نمایش"
+                      setOnClickListener { startActivity(Intent(this@ChatActivity, SettingsActivity::class.java)) }
+                  }
+                  toolbar.addView(settings)
+                  root.addView(toolbar)
 
                   list = ListView(this).apply {
                       divider = null
@@ -1179,6 +1226,28 @@ jobs:
                   }.start()
               }
 
+              private fun deleteMessage(message: Msg) {
+                  if (!Utils.isDefault(this)) {
+                      Toast.makeText(this, "برای حذف پیام، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  android.app.AlertDialog.Builder(this)
+                      .setTitle("حذف پیام")
+                      .setMessage("این پیام از پیامک‌های ذخیره‌شده گوشی حذف شود؟")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("حذف") { _, _ ->
+                          try {
+                              val uri = Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, message.id.toString())
+                              val count = contentResolver.delete(uri, null, null)
+                              if (count > 0) Toast.makeText(this, "پیام حذف شد", Toast.LENGTH_SHORT).show()
+                              else Toast.makeText(this, "حذف پیام انجام نشد", Toast.LENGTH_SHORT).show()
+                              load()
+                          } catch (e: Exception) {
+                              Toast.makeText(this, "خطا در حذف پیام: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }.show()
+              }
+
               private fun queryMsgs(): List<Msg> {
                   val out = ArrayList<Msg>()
                   contentResolver.query(
@@ -1213,11 +1282,19 @@ jobs:
 
                       val bubble = TextView(this@ChatActivity)
                       bubble.text = m.body
-                      bubble.textSize = 15f
-                      bubble.setTextColor(if (outgoing) Color.WHITE else 0xFF212121.toInt())
+                      val prefs = getSharedPreferences("appearance", MODE_PRIVATE)
+                      bubble.textSize = prefs.getInt("text_size", 15).toFloat()
+                      bubble.typeface = when (prefs.getString("font", "sans")) {
+                          "serif" -> Typeface.SERIF
+                          "mono" -> Typeface.MONOSPACE
+                          else -> Typeface.DEFAULT
+                      }
+                      val dark = prefs.getBoolean("dark_mode", false)
+                      val accent = prefs.getInt("accent", 0xFF2E7D32.toInt())
+                      bubble.setTextColor(if (outgoing || dark) Color.WHITE else 0xFF212121.toInt())
                       val bg = GradientDrawable()
-                      bg.cornerRadius = dp(14).toFloat()
-                      bg.setColor(if (outgoing) 0xFF2E7D32.toInt() else 0xFFE6E6E6.toInt())
+                      bg.cornerRadius = dp(prefs.getInt("bubble_radius", 14)).toFloat()
+                      bg.setColor(if (outgoing) accent else if (dark) 0xFF343434.toInt() else 0xFFE6E6E6.toInt())
                       bubble.background = bg
                       bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
                       bubble.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -1229,8 +1306,32 @@ jobs:
                           }
                       }
                       bubble.setOnLongClickListener {
-                          Utils.copy(this@ChatActivity, "sms", m.body)
-                          Toast.makeText(this@ChatActivity, "متن کپی شد", Toast.LENGTH_SHORT).show()
+                          val options = arrayOf("کپی متن پیام", "کپی کد تأیید", "کپی همه پیام‌های گفتگو", "حذف این پیام")
+                          android.app.AlertDialog.Builder(this@ChatActivity)
+                              .setTitle("مدیریت پیام")
+                              .setItems(options) { _, which ->
+                                  when (which) {
+                                      0 -> {
+                                          Utils.copy(this@ChatActivity, "sms", m.body)
+                                          Toast.makeText(this@ChatActivity, "متن پیام کپی شد", Toast.LENGTH_SHORT).show()
+                                      }
+                                      1 -> {
+                                          val found = Utils.findCode(m.body)
+                                          if (found != null) {
+                                              Utils.copy(this@ChatActivity, "code", found)
+                                              Toast.makeText(this@ChatActivity, "کد $found کپی شد", Toast.LENGTH_SHORT).show()
+                                          } else Toast.makeText(this@ChatActivity, "کد مشخصی در پیام پیدا نشد", Toast.LENGTH_SHORT).show()
+                                      }
+                                      2 -> {
+                                          val allText = msgs.joinToString("\n\n") { it.body }
+                                          if (allText.isNotBlank()) {
+                                              Utils.copy(this@ChatActivity, "conversation", allText)
+                                              Toast.makeText(this@ChatActivity, "همه پیام‌های گفتگو کپی شد", Toast.LENGTH_SHORT).show()
+                                          }
+                                      }
+                                      3 -> deleteMessage(m)
+                                  }
+                              }.show()
                           true
                       }
                       val bp = LinearLayout.LayoutParams(
@@ -1291,6 +1392,128 @@ jobs:
                   path.lineTo(cx, cy - s * 0.5f)
                   path.lineTo(cx + s * 0.45f, cy - s * 0.05f)
                   canvas.drawPath(path, paint)
+              }
+          }
+          EOF
+
+      - name: Add appearance settings
+        run: |
+          cat > sms-app/app/src/main/java/com/mohsenm/smsapp/SettingsActivity.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.Spinner
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class SettingsActivity : Activity() {
+              private val prefs by lazy { getSharedPreferences("appearance", MODE_PRIVATE) }
+              private fun dp(v: Int) = Utils.dp(this, v)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(20), dp(16), dp(20), dp(20))
+                      setBackgroundColor(if (prefs.getBoolean("dark_mode", false)) 0xFF181818.toInt() else Color.WHITE)
+                  }
+                  fun label(value: String) {
+                      root.addView(TextView(this).apply {
+                          text = value
+                          textSize = 15f
+                          setTextColor(if (prefs.getBoolean("dark_mode", false)) Color.WHITE else Color.DKGRAY)
+                          setPadding(0, dp(14), 0, dp(6))
+                      })
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "شخصی‌سازی پیامک من"
+                      textSize = 22f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(if (prefs.getBoolean("dark_mode", false)) Color.WHITE else Color.BLACK)
+                  })
+                  label("اندازه متن پیام‌ها")
+                  val sizeValue = TextView(this).apply { text = "${prefs.getInt("text_size", 15)} sp"; setTextColor(Color.GRAY) }
+                  root.addView(sizeValue)
+                  root.addView(SeekBar(this).apply {
+                      max = 14
+                      progress = prefs.getInt("text_size", 15) - 12
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                              val size = progress + 12
+                              sizeValue.text = "$size sp"
+                              prefs.edit().putInt("text_size", size).apply()
+                          }
+                          override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                          override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                      })
+                  })
+                  label("نوع فونت")
+                  val font = Spinner(this)
+                  font.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("ساده", "سریف", "تک‌فاصله"))
+                  font.setSelection(when (prefs.getString("font", "sans")) { "serif" -> 1; "mono" -> 2; else -> 0 })
+                  font.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                      override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                      override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                          prefs.edit().putString("font", listOf("sans", "serif", "mono")[position]).apply()
+                      }
+                  }
+                  root.addView(font)
+                  label("گردی گوشه حباب پیام")
+                  val radiusValue = TextView(this).apply { text = "${prefs.getInt("bubble_radius", 14)} dp"; setTextColor(Color.GRAY) }
+                  root.addView(radiusValue)
+                  root.addView(SeekBar(this).apply {
+                      max = 24
+                      progress = prefs.getInt("bubble_radius", 14) - 4
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                              val radius = progress + 4
+                              radiusValue.text = "$radius dp"
+                              prefs.edit().putInt("bubble_radius", radius).apply()
+                          }
+                          override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                          override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                      })
+                  })
+                  label("رنگ پیام‌های ارسالی")
+                  val colors = listOf(0xFF2E7D32.toInt(), 0xFF1565C0.toInt(), 0xFF6A1B9A.toInt(), 0xFF00838F.toInt(), 0xFF424242.toInt())
+                  val colorNames = listOf("سبز", "آبی", "بنفش", "فیروزه‌ای", "ذغالی")
+                  val colorSpinner = Spinner(this)
+                  colorSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, colorNames)
+                  colorSpinner.setSelection(colors.indexOf(prefs.getInt("accent", colors[0])).coerceAtLeast(0))
+                  colorSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                      override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                      override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                          prefs.edit().putInt("accent", colors[position]).apply()
+                      }
+                  }
+                  root.addView(colorSpinner)
+                  val dark = Switch(this).apply {
+                      text = "حالت تاریک"
+                      textSize = 16f
+                      setTextColor(if (prefs.getBoolean("dark_mode", false)) Color.WHITE else Color.BLACK)
+                      isChecked = prefs.getBoolean("dark_mode", false)
+                      setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean("dark_mode", checked).apply() }
+                  }
+                  root.addView(dark)
+                  root.addView(Button(this).apply {
+                      text = "ذخیره و بازگشت"
+                      setOnClickListener {
+                          Toast.makeText(this@SettingsActivity, "تنظیمات ذخیره شد؛ برای اعمال کامل، مکالمه را دوباره باز کنید", Toast.LENGTH_LONG).show()
+                          finish()
+                      }
+                  })
+                  setContentView(root)
               }
           }
           EOF
