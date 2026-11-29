@@ -801,6 +801,7 @@ jobs:
           import android.graphics.drawable.ColorDrawable
           import android.graphics.drawable.GradientDrawable
           import android.os.Bundle
+          import android.provider.Telephony
           import android.text.TextUtils
           import android.view.Gravity
           import android.view.View
@@ -812,8 +813,12 @@ jobs:
           import android.widget.TextView
           import android.widget.Toast
 
+          // یک «پوشه» در سطل زباله: همه پیام‌های حذف‌شده یک مخاطب
+          class TGroup(val key: String, val address: String, val name: String, val items: List<TrashItem>)
+
           class TrashActivity : Activity() {
-              private val items = ArrayList<TrashItem>()
+              private val groups = ArrayList<TGroup>()
+              private var openKey: String? = null
               private val selected = LinkedHashSet<Long>()
               private val adapter = TAdapter()
               private lateinit var titleTv: TextView
@@ -822,6 +827,13 @@ jobs:
               private lateinit var emptyTv: TextView
 
               private fun dp(v: Int) = Utils.dp(this, v)
+
+              private fun num(n: Int): String = String.format(Utils.fa, "%d", n)
+
+              private fun openGroup(): TGroup? {
+                  val k = openKey ?: return null
+                  return groups.firstOrNull { it.key == k }
+              }
 
               private fun barItem(icon: Int, label: String, action: () -> Unit): LinearLayout {
                   val item = LinearLayout(this)
@@ -871,6 +883,8 @@ jobs:
                   titleTv.textSize = 20f
                   titleTv.setTextColor(Color.BLACK)
                   titleTv.setTypeface(null, Typeface.BOLD)
+                  titleTv.maxLines = 1
+                  titleTv.ellipsize = TextUtils.TruncateAt.END
                   bar.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                   emptyBtn = TextView(this)
                   emptyBtn.text = "خالی کردن"
@@ -882,7 +896,7 @@ jobs:
                   root.addView(bar)
 
                   val hint = TextView(this)
-                  hint.text = "پیام‌های حذف‌شده تا ۱۰ روز در سطل می‌مانند و بعد از آن برای همیشه پاک می‌شوند."
+                  hint.text = "پیام‌های حذف‌شده تا ۱۰ روز در سطل می‌مانند و بعد از آن برای همیشه پاک می‌شوند. برای دیدن پیام‌های هر مخاطب، پوشه‌اش را باز کنید."
                   hint.textSize = 13f
                   hint.setTextColor(0xFF888888.toInt())
                   hint.setPadding(dp(20), dp(4), dp(20), dp(12))
@@ -892,9 +906,23 @@ jobs:
                   list.divider = ColorDrawable(0xFFEEEEEE.toInt())
                   list.dividerHeight = 1
                   list.adapter = adapter
-                  list.setOnItemClickListener { _, _, pos, _ -> toggle(items[pos].rowId) }
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      val og = openGroup()
+                      if (og == null) {
+                          val g = groups[pos]
+                          if (selected.isNotEmpty()) {
+                              toggleGroup(g)
+                          } else {
+                              openKey = g.key
+                              updateUi()
+                          }
+                      } else {
+                          toggle(og.items[pos].rowId)
+                      }
+                  }
                   list.setOnItemLongClickListener { _, _, pos, _ ->
-                      toggle(items[pos].rowId)
+                      val og = openGroup()
+                      if (og == null) toggleGroup(groups[pos]) else toggle(og.items[pos].rowId)
                       true
                   }
                   root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -935,6 +963,9 @@ jobs:
                   if (selected.isNotEmpty()) {
                       selected.clear()
                       updateUi()
+                  } else if (openKey != null) {
+                      openKey = null
+                      updateUi()
                   } else {
                       super.onBackPressed()
                   }
@@ -945,10 +976,19 @@ jobs:
                   updateUi()
               }
 
+              // انتخاب/لغو انتخاب همه پیام‌های یک پوشه
+              private fun toggleGroup(g: TGroup) {
+                  val ids = g.items.map { it.rowId }
+                  if (selected.containsAll(ids)) selected.removeAll(ids.toSet()) else selected.addAll(ids)
+                  updateUi()
+              }
+
               private fun updateUi() {
+                  val og = openGroup()
                   val active = selected.isNotEmpty()
-                  titleTv.text = if (active) "${selected.size} مورد انتخاب‌شده" else "سطل زباله"
-                  emptyBtn.visibility = if (active || items.isEmpty()) View.GONE else View.VISIBLE
+                  titleTv.text = if (active) num(selected.size) + " پیام انتخاب‌شده" else if (og != null) og.name else "سطل زباله"
+                  emptyBtn.text = if (og != null) "خالی کردن پوشه" else "خالی کردن"
+                  emptyBtn.visibility = if (active || groups.isEmpty()) View.GONE else View.VISIBLE
                   bottomBar.visibility = if (active) View.VISIBLE else View.GONE
                   adapter.notifyDataSetChanged()
               }
@@ -960,10 +1000,20 @@ jobs:
                       } catch (e: Exception) {
                           emptyList()
                       }
+                      // پیام‌های یک مخاطب (با 0912 یا +98912 فرقی ندارد) در یک پوشه جمع می‌شوند
+                      val map = LinkedHashMap<String, ArrayList<TrashItem>>()
+                      for (t in res) map.getOrPut(Utils.key(t.address)) { ArrayList() }.add(t)
+                      val built = ArrayList<TGroup>()
+                      for ((k, v) in map) {
+                          val sorted = v.sortedBy { it.date }
+                          built.add(TGroup(k, sorted[0].address, Utils.contactName(this, sorted[0].address), sorted))
+                      }
                       runOnUiThread {
-                          items.clear()
-                          items.addAll(res)
-                          selected.retainAll(items.map { it.rowId }.toSet())
+                          groups.clear()
+                          groups.addAll(built)
+                          val valid = built.flatMap { g -> g.items.map { it.rowId } }.toSet()
+                          selected.retainAll(valid)
+                          if (openKey != null && built.none { it.key == openKey }) openKey = null
                           updateUi()
                       }
                   }.start()
@@ -983,7 +1033,7 @@ jobs:
                           0
                       }
                       runOnUiThread {
-                          Toast.makeText(this, "$n پیام بازیابی شد", Toast.LENGTH_LONG).show()
+                          Toast.makeText(this, num(n) + " پیام بازیابی شد", Toast.LENGTH_LONG).show()
                           selected.clear()
                           load()
                       }
@@ -995,7 +1045,7 @@ jobs:
                   val ids = selected.toList()
                   AlertDialog.Builder(this)
                       .setTitle("حذف دائمی")
-                      .setMessage("${ids.size} پیام برای همیشه پاک شوند؟ این کار قابل بازگشت نیست.")
+                      .setMessage(num(ids.size) + " پیام برای همیشه پاک شوند؟ این کار قابل بازگشت نیست.")
                       .setNegativeButton("انصراف", null)
                       .setPositiveButton("حذف") { _, _ ->
                           Thread {
@@ -1012,16 +1062,22 @@ jobs:
                       .show()
               }
 
+              // داخل پوشه: فقط پیام‌های همان پوشه؛ در صفحه اصلی: کل سطل
               private fun confirmEmpty() {
-                  if (items.isEmpty()) return
+                  if (groups.isEmpty()) return
+                  val og = openGroup()
+                  val ids: List<Long>? = og?.items?.map { it.rowId }
                   AlertDialog.Builder(this)
-                      .setTitle("خالی کردن سطل زباله")
-                      .setMessage("همه پیام‌های سطل برای همیشه پاک شوند؟ این کار قابل بازگشت نیست.")
+                      .setTitle(if (og != null) "خالی کردن پوشه" else "خالی کردن سطل زباله")
+                      .setMessage(
+                          if (og != null) "همه پیام‌های این پوشه برای همیشه پاک شوند؟ این کار قابل بازگشت نیست."
+                          else "همه پیام‌های سطل برای همیشه پاک شوند؟ این کار قابل بازگشت نیست."
+                      )
                       .setNegativeButton("انصراف", null)
                       .setPositiveButton("خالی کن") { _, _ ->
                           Thread {
                               try {
-                                  Trash.empty(this)
+                                  if (ids != null) Trash.deleteForever(this, ids) else Trash.empty(this)
                               } catch (e: Exception) {
                               }
                               runOnUiThread {
@@ -1034,50 +1090,108 @@ jobs:
               }
 
               private inner class TAdapter : BaseAdapter() {
-                  override fun getCount(): Int = items.size
-                  override fun getItem(position: Int): Any = items[position]
-                  override fun getItemId(position: Int): Long = items[position].rowId
+                  override fun getCount(): Int {
+                      val og = openGroup()
+                      return if (og == null) groups.size else og.items.size
+                  }
 
-                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                      val t = items[position]
-                      val isSel = selected.contains(t.rowId)
+                  override fun getItem(position: Int): Any {
+                      val og = openGroup()
+                      return if (og == null) groups[position] else og.items[position]
+                  }
 
+                  override fun getItemId(position: Int): Long {
+                      val og = openGroup()
+                      return if (og == null) position.toLong() else og.items[position].rowId
+                  }
+
+                  private fun mark(text: String, isSel: Boolean, size: Float): TextView {
+                      val m = TextView(this@TrashActivity)
+                      m.text = text
+                      m.textSize = size
+                      m.gravity = Gravity.CENTER
+                      m.setTextColor(if (isSel) Color.WHITE else 0xFF777777.toInt())
+                      val bg = GradientDrawable()
+                      bg.shape = GradientDrawable.OVAL
+                      bg.setColor(if (isSel) 0xFF2878D0.toInt() else 0xFFF0F0F0.toInt())
+                      m.background = bg
+                      return m
+                  }
+
+                  private fun rowBase(isSel: Boolean): LinearLayout {
                       val row = LinearLayout(this@TrashActivity)
                       row.orientation = LinearLayout.HORIZONTAL
                       row.gravity = Gravity.CENTER_VERTICAL
                       row.setPadding(dp(16), dp(12), dp(16), dp(12))
                       row.setBackgroundColor(if (isSel) 0xFFE8F1FF.toInt() else Color.WHITE)
+                      return row
+                  }
 
-                      val mark = TextView(this@TrashActivity)
-                      mark.text = if (isSel) "✓" else "●"
-                      mark.textSize = if (isSel) 18f else 20f
-                      mark.gravity = Gravity.CENTER
-                      mark.setTextColor(if (isSel) Color.WHITE else 0xFFAAAAAA.toInt())
-                      val bg = GradientDrawable()
-                      bg.shape = GradientDrawable.OVAL
-                      bg.setColor(if (isSel) 0xFF2878D0.toInt() else 0xFFF0F0F0.toInt())
-                      mark.background = bg
-                      row.addView(mark, LinearLayout.LayoutParams(dp(44), dp(44)))
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val og = openGroup()
+                      return if (og == null) groupRow(groups[position]) else messageRow(og.items[position])
+                  }
+
+                  // ردیف یک پوشه (مخاطب)
+                  private fun groupRow(g: TGroup): View {
+                      val ids = g.items.map { it.rowId }
+                      val isSel = selected.containsAll(ids)
+                      val row = rowBase(isSel)
+                      row.addView(mark(if (isSel) "✓" else num(g.items.size), isSel, 16f), LinearLayout.LayoutParams(dp(48), dp(48)))
 
                       val content = LinearLayout(this@TrashActivity)
                       content.orientation = LinearLayout.VERTICAL
                       content.setPadding(dp(14), 0, dp(4), 0)
                       val name = TextView(this@TrashActivity)
-                      name.text = Utils.contactName(this@TrashActivity, t.address)
+                      name.text = g.name
                       name.textSize = 16f
                       name.setTextColor(Color.BLACK)
                       name.setTypeface(null, Typeface.BOLD)
+                      val last = g.items.last()
                       val body = TextView(this@TrashActivity)
-                      body.text = t.body
+                      body.text = last.body
                       body.textSize = 14f
                       body.setTextColor(0xFF666666.toInt())
                       body.maxLines = 2
                       body.ellipsize = TextUtils.TruncateAt.END
+                      val soonest = g.items.minOf { Trash.daysLeft(it) }
                       val info = TextView(this@TrashActivity)
-                      info.text = Utils.fmtDate(t.date) + " · " + Trash.daysLeft(t) + " روز تا حذف دائمی"
+                      info.text = num(g.items.size) + " پیام · " + num(soonest) + " روز تا حذف دائمی"
                       info.textSize = 12f
                       info.setTextColor(0xFF999999.toInt())
                       content.addView(name)
+                      content.addView(body)
+                      content.addView(info)
+                      row.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                      val arrow = TextView(this@TrashActivity)
+                      arrow.text = "›"
+                      arrow.textSize = 24f
+                      arrow.setTextColor(0xFFAAAAAA.toInt())
+                      row.addView(arrow)
+                      return row
+                  }
+
+                  // ردیف یک پیام داخل پوشه
+                  private fun messageRow(t: TrashItem): View {
+                      val isSel = selected.contains(t.rowId)
+                      val row = rowBase(isSel)
+                      row.addView(mark(if (isSel) "✓" else "●", isSel, 16f), LinearLayout.LayoutParams(dp(36), dp(36)))
+
+                      val content = LinearLayout(this@TrashActivity)
+                      content.orientation = LinearLayout.VERTICAL
+                      content.setPadding(dp(14), 0, dp(4), 0)
+                      val body = TextView(this@TrashActivity)
+                      body.text = t.body
+                      body.textSize = 15f
+                      body.setTextColor(0xFF222222.toInt())
+                      body.maxLines = 6
+                      body.ellipsize = TextUtils.TruncateAt.END
+                      val kind = if (t.type == Telephony.Sms.MESSAGE_TYPE_INBOX) "دریافتی" else "ارسالی"
+                      val info = TextView(this@TrashActivity)
+                      info.text = kind + " · " + Utils.fmtDate(t.date) + " · " + num(Trash.daysLeft(t)) + " روز تا حذف دائمی"
+                      info.textSize = 12f
+                      info.setTextColor(0xFF999999.toInt())
                       content.addView(body)
                       content.addView(info)
                       row.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
