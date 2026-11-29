@@ -1297,6 +1297,7 @@ jobs:
           import android.view.View
           import android.view.ViewGroup
           import android.view.Window
+          import android.view.WindowManager
           import android.widget.LinearLayout
           import android.widget.PopupWindow
           import android.widget.TextView
@@ -1370,36 +1371,112 @@ jobs:
               fun showDialog(ctx: Context, title: String, items: List<Pair<String, () -> Unit>>) {
                   val dialog = Dialog(ctx)
                   dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-                  val box = column(ctx)
-                  box.setPadding(Utils.dp(ctx, 10), Utils.dp(ctx, 18), Utils.dp(ctx, 10), Utils.dp(ctx, 12))
 
-                  val titleTv = TextView(ctx)
-                  titleTv.text = title
-                  titleTv.textSize = 19f
-                  titleTv.setTypeface(null, Typeface.BOLD)
-                  titleTv.setTextColor(0xFF111111.toInt())
-                  titleTv.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                  titleTv.setPadding(Utils.dp(ctx, 20), 0, Utils.dp(ctx, 20), Utils.dp(ctx, 10))
-                  box.addView(titleTv, rowParams)
+                  val box = LinearLayout(ctx).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      background = rounded(ctx, Color.WHITE, 28)
+                      setPadding(Utils.dp(ctx, 10), Utils.dp(ctx, 16), Utils.dp(ctx, 10), Utils.dp(ctx, 12))
+                  }
 
-                  for ((label, action) in items) {
-                      box.addView(item(ctx, label) {
+                  val header = LinearLayout(ctx).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(Utils.dp(ctx, 14), Utils.dp(ctx, 2), Utils.dp(ctx, 14), Utils.dp(ctx, 12))
+                  }
+                  val titleTv = TextView(ctx).apply {
+                      text = title
+                      textSize = 19f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(0xFF172033.toInt())
+                      gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                  }
+                  header.addView(titleTv, rowParams)
+                  val subtitle = TextView(ctx).apply {
+                      text = "عملیات موردنظر را انتخاب کنید"
+                      textSize = 12f
+                      setTextColor(0xFF7B8494.toInt())
+                      setPadding(0, Utils.dp(ctx, 4), 0, 0)
+                  }
+                  header.addView(subtitle, rowParams)
+                  box.addView(header)
+
+                  for ((index, pair) in items.withIndex()) {
+                      val (label, action) = pair
+                      val danger = label.startsWith("حذف")
+                      val symbol = when {
+                          label.contains("کپی متن") -> "▣"
+                          label.contains("کد") || label.contains("شماره") -> "⌗"
+                          label.contains("همه پیام") -> "▤"
+                          label.contains("ستاره") -> "★"
+                          danger -> "⌫"
+                          else -> "•"
+                      }
+                      val tint = if (danger) 0xFFC62828.toInt() else if (label.contains("ستاره")) 0xFFE0A000.toInt() else 0xFF2878D0.toInt()
+                      val row = LinearLayout(ctx).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          layoutDirection = View.LAYOUT_DIRECTION_RTL
+                          minimumHeight = Utils.dp(ctx, 58)
+                          setPadding(Utils.dp(ctx, 12), Utils.dp(ctx, 6), Utils.dp(ctx, 12), Utils.dp(ctx, 6))
+                          background = StateListDrawable().apply {
+                              addState(intArrayOf(android.R.attr.state_pressed), rounded(ctx, 0xFFEFF4FA.toInt(), 16))
+                              addState(intArrayOf(), rounded(ctx, Color.TRANSPARENT, 16))
+                          }
+                          isClickable = true
+                          isFocusable = true
+                      }
+                      val icon = TextView(ctx).apply {
+                          text = symbol
+                          textSize = 21f
+                          setTypeface(null, Typeface.BOLD)
+                          setTextColor(tint)
+                          gravity = Gravity.CENTER
+                          background = rounded(ctx, if (danger) 0xFFFFEEEE.toInt() else if (label.contains("ستاره")) 0xFFFFF6DF.toInt() else 0xFFEAF2FC.toInt(), 16)
+                      }
+                      row.addView(icon, LinearLayout.LayoutParams(Utils.dp(ctx, 40), Utils.dp(ctx, 40)))
+                      val text = TextView(ctx).apply {
+                          this.text = label
+                          textSize = 15.5f
+                          setTextColor(if (danger) 0xFFC62828.toInt() else 0xFF202938.toInt())
+                          gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                          setPadding(Utils.dp(ctx, 14), 0, Utils.dp(ctx, 8), 0)
+                      }
+                      row.addView(text, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      val chevron = TextView(ctx).apply {
+                          text = "‹"
+                          textSize = 24f
+                          setTextColor(0xFFB0B7C3.toInt())
+                          gravity = Gravity.CENTER
+                      }
+                      row.addView(chevron, LinearLayout.LayoutParams(Utils.dp(ctx, 22), Utils.dp(ctx, 40)))
+                      row.setOnClickListener {
                           dialog.dismiss()
                           action()
-                      }, rowParams)
+                      }
+                      box.addView(row, rowParams)
+                      if (index < items.lastIndex) {
+                          val line = View(ctx).apply { setBackgroundColor(0xFFF0F2F5.toInt()) }
+                          val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Utils.dp(ctx, 1))
+                          lp.setMargins(Utils.dp(ctx, 58), 0, Utils.dp(ctx, 12), 0)
+                          box.addView(line, lp)
+                      }
                   }
 
                   dialog.setContentView(box)
-                  val win = dialog.window
-                  if (win != null) {
-                      win.setBackgroundDrawable(rounded(ctx, Color.WHITE, 28))
-                      win.setDimAmount(0.45f)
-                      win.setLayout(
-                          (ctx.resources.displayMetrics.widthPixels * 0.86).toInt(),
-                          ViewGroup.LayoutParams.WRAP_CONTENT
-                      )
-                  }
+                  dialog.setCancelable(true)
                   dialog.show()
+                  dialog.window?.let { win ->
+                      win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                      win.setDimAmount(0.42f)
+                      win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                      win.setLayout((ctx.resources.displayMetrics.widthPixels * 0.94).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                      win.attributes = win.attributes.apply {
+                          gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                          y = Utils.dp(ctx, 12)
+                      }
+                  }
               }
           }
           EOF
@@ -3682,6 +3759,285 @@ jobs:
               }
           }
           EOF
+
+      - name: Add scheduled SMS feature
+        run: |
+          cat > sms-app/app/src/main/java/com/mohsenm/smsapp/ScheduledSms.kt <<'EOF'
+          package com.mohsenm.smsapp
+          
+          import android.app.Activity
+          import android.app.AlarmManager
+          import android.app.AlertDialog
+          import android.app.DatePickerDialog
+          import android.app.PendingIntent
+          import android.app.TimePickerDialog
+          import android.content.BroadcastReceiver
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+          
+           data class ScheduledSms(val id: Long, val address: String, val body: String, val sendAt: Long, val status: String)
+          
+          object ScheduledSmsStore {
+              private class Db(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "scheduled_sms.db", null, 1) {
+                  override fun onCreate(db: SQLiteDatabase) {
+                      db.execSQL("CREATE TABLE scheduled(_id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL, body TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'در انتظار ارسال')")
+                  }
+                  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+              }
+          
+              private fun db(ctx: Context) = Db(ctx).writableDatabase
+          
+              fun add(ctx: Context, address: String, body: String, sendAt: Long): Long {
+                  val v = ContentValues().apply {
+                      put("address", address); put("body", body); put("send_at", sendAt); put("status", "در انتظار ارسال")
+                  }
+                  val id = db(ctx).insert("scheduled", null, v)
+                  if (id > 0) arm(ctx, id, sendAt)
+                  return id
+              }
+          
+              fun all(ctx: Context): List<ScheduledSms> {
+                  val out = ArrayList<ScheduledSms>()
+                  val c = db(ctx).query("scheduled", null, null, null, null, null, "send_at ASC")
+                  c.use {
+                      while (it.moveToNext()) out.add(ScheduledSms(it.getLong(0), it.getString(1) ?: "", it.getString(2) ?: "", it.getLong(3), it.getString(4) ?: ""))
+                  }
+                  return out
+              }
+          
+              fun get(ctx: Context, id: Long): ScheduledSms? = all(ctx).firstOrNull { it.id == id }
+          
+              fun update(ctx: Context, id: Long, body: String, sendAt: Long) {
+                  val v = ContentValues().apply { put("body", body); put("send_at", sendAt); put("status", "در انتظار ارسال") }
+                  db(ctx).update("scheduled", v, "_id=?", arrayOf(id.toString()))
+                  arm(ctx, id, sendAt)
+              }
+          
+              fun updateStatus(ctx: Context, id: Long, status: String) {
+                  val v = ContentValues().apply { put("status", status) }
+                  db(ctx).update("scheduled", v, "_id=?", arrayOf(id.toString()))
+              }
+          
+              fun remove(ctx: Context, id: Long) {
+                  cancelAlarm(ctx, id)
+                  db(ctx).delete("scheduled", "_id=?", arrayOf(id.toString()))
+              }
+          
+              fun rescheduleAll(ctx: Context) {
+                  all(ctx).filter { it.status == "در انتظار ارسال" }.forEach { arm(ctx, it.id, it.sendAt) }
+              }
+          
+              private fun pending(ctx: Context, id: Long): PendingIntent {
+                  val i = Intent(ctx, ScheduledSmsReceiver::class.java).putExtra("scheduled_id", id)
+                  return PendingIntent.getBroadcast(ctx, id.toInt(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+              }
+          
+              private fun arm(ctx: Context, id: Long, at: Long) {
+                  val alarm = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(ctx, id))
+              }
+          
+              private fun cancelAlarm(ctx: Context, id: Long) {
+                  val alarm = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  alarm.cancel(pending(ctx, id))
+              }
+          }
+          
+          class ScheduledSmsReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val id = intent.getLongExtra("scheduled_id", -1L)
+                  if (id <= 0) return
+                  val item = ScheduledSmsStore.get(context, id) ?: return
+                  val pending = goAsync()
+                  Thread {
+                      try {
+                          val hasPermission = context.checkSelfPermission(android.Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+                          if (!Utils.isDefault(context) || !hasPermission) {
+                              ScheduledSmsStore.updateStatus(context, id, "ارسال نشد؛ برنامه پیش‌فرض یا مجوز ارسال لازم است")
+                          } else {
+                              val error = Sender.send(context, item.address, item.body)
+                              if (error == null) ScheduledSmsStore.remove(context, id)
+                              else ScheduledSmsStore.updateStatus(context, id, "خطا: $error")
+                          }
+                      } catch (e: Exception) {
+                          ScheduledSmsStore.updateStatus(context, id, "خطا: ${e.message ?: e.javaClass.simpleName}")
+                      } finally {
+                          pending.finish()
+                      }
+                  }.start()
+              }
+          }
+          
+          class ScheduledSmsBootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == "android.intent.action.MY_PACKAGE_REPLACED") {
+                      ScheduledSmsStore.rescheduleAll(context)
+                  }
+              }
+          }
+          
+          class ScheduledSmsActivity : Activity() {
+              private lateinit var list: ListView
+              private val rows = ArrayList<ScheduledSms>()
+              private val fmt = SimpleDateFormat("yyyy/MM/dd  HH:mm", Locale("fa"))
+              private fun dp(v: Int) = Utils.dp(this, v)
+          
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFFF6F7F9.toInt()); setPadding(dp(16), dp(12), dp(16), dp(12)) }
+                  root.addView(TextView(this).apply { text = "پیامک‌های زمان‌بندی‌شده"; textSize = 21f; setTextColor(Color.BLACK); typeface = Typeface.DEFAULT_BOLD; setPadding(dp(4), dp(8), dp(4), dp(14)) })
+                  list = ListView(this).apply { divider = null; dividerHeight = dp(8); adapter = RowsAdapter() }
+                  root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+                  root.addView(TextView(this).apply { text = "زمان ارسال ممکن است به‌دلیل محدودیت‌های اندروید کمی جابه‌جا شود."; textSize = 12f; setTextColor(0xFF777777.toInt()); setPadding(dp(6), dp(12), dp(6), dp(4)) })
+                  setContentView(root)
+                  list.setOnItemClickListener { _, _, pos, _ -> if (pos in rows.indices) showActions(rows[pos]) }
+                  refresh()
+              }
+          
+              override fun onResume() { super.onResume(); if (::list.isInitialized) refresh() }
+          
+              private fun refresh() {
+                  rows.clear(); rows.addAll(ScheduledSmsStore.all(this)); (list.adapter as? BaseAdapter)?.notifyDataSetChanged()
+              }
+          
+              private inner class RowsAdapter : BaseAdapter() {
+                  override fun getCount() = rows.size
+                  override fun getItem(position: Int) = rows[position]
+                  override fun getItemId(position: Int) = rows[position].id
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val item = rows[position]
+                      val card = LinearLayout(this@ScheduledSmsActivity).apply {
+                          orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                          background = android.graphics.drawable.GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(18).toFloat() }
+                          setPadding(dp(16), dp(12), dp(16), dp(12))
+                      }
+                      card.addView(TextView(this@ScheduledSmsActivity).apply { text = Utils.contactName(this@ScheduledSmsActivity, item.address) + "  ·  " + item.address; textSize = 14f; setTextColor(0xFF1565C0.toInt()); typeface = Typeface.DEFAULT_BOLD })
+                      card.addView(TextView(this@ScheduledSmsActivity).apply { text = item.body; textSize = 16f; setTextColor(Color.BLACK); setPadding(0, dp(7), 0, dp(7)); maxLines = 4 })
+                      card.addView(TextView(this@ScheduledSmsActivity).apply { text = fmt.format(Date(item.sendAt)) + "  ·  " + item.status; textSize = 12f; setTextColor(if (item.status == "در انتظار ارسال") 0xFF777777.toInt() else 0xFFC62828.toInt()) })
+                      return card
+                  }
+              }
+          
+              private fun showActions(item: ScheduledSms) {
+                  AlertDialog.Builder(this).setTitle("مدیریت پیام زمان‌بندی‌شده")
+                      .setItems(arrayOf("ویرایش متن پیام", "تغییر زمان ارسال", "لغو و حذف پیام")) { _, which ->
+                          when (which) {
+                              0 -> editBody(item)
+                              1 -> chooseTime(item) { at -> ScheduledSmsStore.update(this, item.id, item.body, at); refresh() }
+                              2 -> AlertDialog.Builder(this).setMessage("این پیام زمان‌بندی‌شده لغو شود؟")
+                                  .setNegativeButton("بازگشت", null).setPositiveButton("لغو پیام") { _, _ -> ScheduledSmsStore.remove(this, item.id); refresh() }.show()
+                          }
+                      }.setNegativeButton("بستن", null).show()
+              }
+          
+              private fun editBody(item: ScheduledSms) {
+                  val et = EditText(this).apply { setText(item.body); minLines = 3; gravity = Gravity.TOP; setPadding(dp(12), dp(10), dp(12), dp(10)) }
+                  AlertDialog.Builder(this).setTitle("ویرایش متن پیام").setView(et)
+                      .setNegativeButton("انصراف", null).setPositiveButton("ذخیره") { _, _ ->
+                          val text = et.text.toString().trim()
+                          if (text.isNotEmpty()) ScheduledSmsStore.update(this, item.id, text, item.sendAt)
+                          refresh()
+                      }.show()
+              }
+          
+              private fun chooseTime(item: ScheduledSms, onChosen: (Long) -> Unit) {
+                  val cal = Calendar.getInstance().apply { timeInMillis = maxOf(item.sendAt, System.currentTimeMillis() + 60000) }
+                  DatePickerDialog(this, { _, y, m, d ->
+                      TimePickerDialog(this, { _, h, min ->
+                          val chosen = Calendar.getInstance().apply { set(y, m, d, h, min, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+                          if (chosen <= System.currentTimeMillis()) Toast.makeText(this, "زمان باید در آینده باشد", Toast.LENGTH_SHORT).show() else onChosen(chosen)
+                      }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true).show()
+                  }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+              }
+          }
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path("sms-app/app/src/main/java/com/mohsenm/smsapp")
+          chat = base / "ChatActivity.kt"
+          s = chat.read_text()
+          anchor = "        bottom.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))"
+          insert = anchor + "\n        val scheduleBtn = TextView(this).apply {\n            text = \"◷\"; textSize = 25f; gravity = Gravity.CENTER\n            setTextColor(0xFF1565C0.toInt()); contentDescription = \"زمان‌بندی ارسال پیام\"\n            setPadding(dp(7), 0, dp(7), 0)\n            setOnClickListener { scheduleCurrentMessage() }\n        }\n        bottom.addView(scheduleBtn, LinearLayout.LayoutParams(dp(42), dp(44)))"
+          if anchor not in s: raise SystemExit("Chat input insertion point not found")
+          s = s.replace(anchor, insert, 1)
+          menu_anchor = '\"تنظیمات نمایش\" to { startActivity(Intent(this@ChatActivity, SettingsActivity::class.java)) }'
+          if menu_anchor not in s: raise SystemExit("Chat menu insertion point not found")
+          s = s.replace(menu_anchor, '\"پیام‌های زمان‌بندی‌شده\" to { startActivity(Intent(this@ChatActivity, ScheduledSmsActivity::class.java)) },\n                    ' + menu_anchor, 1)
+          marker = "    private fun doSend() {"
+          method = '''    private fun scheduleCurrentMessage() {
+                  val text = input.text.toString().trim()
+                  if (text.isEmpty()) { Toast.makeText(this, "ابتدا متن پیام را بنویسید", Toast.LENGTH_SHORT).show(); return }
+                  if (!Utils.isDefault(this)) { Toast.makeText(this, "ابتدا برنامه را به‌عنوان پیامک پیش‌فرض تنظیم کنید", Toast.LENGTH_LONG).show(); return }
+                  if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.SEND_SMS), 31)
+                      Toast.makeText(this, "مجوز ارسال پیامک را بدهید و دوباره تلاش کنید", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val cal = java.util.Calendar.getInstance().apply { add(java.util.Calendar.HOUR_OF_DAY, 1) }
+                  android.app.DatePickerDialog(this, { _, year, month, day ->
+                      android.app.TimePickerDialog(this, { _, hour, minute ->
+                          val at = java.util.Calendar.getInstance().apply { set(year, month, day, hour, minute, 0); set(java.util.Calendar.MILLISECOND, 0) }.timeInMillis
+                          if (at <= System.currentTimeMillis()) { Toast.makeText(this, "زمان انتخابی باید در آینده باشد", Toast.LENGTH_SHORT).show(); return@TimePickerDialog }
+                          val id = ScheduledSmsStore.add(this, address, text, at)
+                          if (id > 0) { input.setText(""); Toast.makeText(this, "پیام برای زمان انتخاب‌شده ذخیره شد", Toast.LENGTH_LONG).show() }
+                          else Toast.makeText(this, "ذخیره پیام زمان‌بندی‌شده ناموفق بود", Toast.LENGTH_LONG).show()
+                      }, cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE), true).show()
+                  }, cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH), cal.get(java.util.Calendar.DAY_OF_MONTH)).show()
+              }
+
+          '''
+          if marker not in s: raise SystemExit("doSend marker not found")
+          s = s.replace(marker, method + marker, 1)
+          chat.write_text(s)
+
+          main = base / "MainActivity.kt"
+          s = main.read_text()
+          menu_anchor = '\"تنظیمات\" to { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }'
+          if menu_anchor not in s: raise SystemExit("Main menu insertion point not found")
+          s = s.replace(menu_anchor, '\"پیام‌های زمان‌بندی‌شده\" to { startActivity(Intent(this@MainActivity, ScheduledSmsActivity::class.java)) },\n                    ' + menu_anchor, 1)
+          main.write_text(s)
+
+          manifest = Path("sms-app/app/src/main/AndroidManifest.xml")
+          s = manifest.read_text()
+          if "android.permission.RECEIVE_BOOT_COMPLETED" not in s:
+              s = s.replace('<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />', '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />', 1)
+          needle = '''        <receiver android:name=".DeleteReceiver" android:exported="false" />'''
+          replacement = needle + '''
+              <activity android:name=".ScheduledSmsActivity" android:exported="false" />
+              <receiver android:name=".ScheduledSmsReceiver" android:exported="false" />
+              <receiver android:name=".ScheduledSmsBootReceiver" android:enabled="true" android:exported="false">
+                  <intent-filter>
+                      <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                  </intent-filter>
+              </receiver>'''
+          if "ScheduledSmsBootReceiver" not in s:
+              if needle not in s: raise SystemExit("Manifest receiver insertion point not found")
+              s = s.replace(needle, replacement, 1)
+          manifest.write_text(s)
+          PY
 
       - name: Build debug APK
         working-directory: sms-app
