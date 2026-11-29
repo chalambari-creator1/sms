@@ -1,6 +1,6 @@
 name: Build SMS App
 
-on:
+on:دا
   workflow_dispatch:
   push:
     branches: [ main, master ]
