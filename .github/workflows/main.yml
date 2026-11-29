@@ -87,6 +87,27 @@ jobs:
           </resources>
           EOF
 
+          cat > $P/app/src/main/res/drawable/bg_dialog_round.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#FFFFFFFF" />
+              <corners android:radius="26dp" />
+          </shape>
+          EOF
+
+          cat > $P/app/src/main/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+                  <item name="android:alertDialogTheme">@style/RoundAlertDialog</item>
+              </style>
+              <style name="RoundAlertDialog" parent="android:Theme.Material.Light.Dialog.Alert">
+                  <item name="android:windowBackground">@drawable/bg_dialog_round</item>
+                  <item name="android:windowElevation">12dp</item>
+              </style>
+          </resources>
+          EOF
+
           cat > $P/app/src/main/res/drawable/ic_app.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
@@ -167,7 +188,7 @@ jobs:
                   android:roundIcon="@drawable/ic_launcher_sms"
                   android:label="@string/app_name"
                   android:supportsRtl="true"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  android:theme="@style/AppTheme">
 
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -1481,6 +1502,196 @@ jobs:
           }
           EOF
 
+          cat > $J/Avatar.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.BitmapShader
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.ContactsContract
+          import android.util.LruCache
+          import android.view.View
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Executors
+
+          // بارگذاری و کش عکس مخاطبین در پس‌زمینه
+          object AvatarStore {
+              private val photos = LruCache<String, Bitmap>(80)
+              private val missing = ConcurrentHashMap.newKeySet<String>()
+              private val pending = ConcurrentHashMap.newKeySet<String>()
+              private val pool = Executors.newFixedThreadPool(2)
+              private val main = Handler(Looper.getMainLooper())
+
+              fun cached(number: String): Bitmap? = synchronized(photos) { photos.get(number) }
+
+              fun load(ctx: Context, number: String, done: () -> Unit) {
+                  if (number.isEmpty() || missing.contains(number) || cached(number) != null) return
+                  if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return
+                  if (!pending.add(number)) return
+                  val app = ctx.applicationContext
+                  pool.execute {
+                      var bmp: Bitmap? = null
+                      try {
+                          val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+                          app.contentResolver.query(
+                              uri, arrayOf(ContactsContract.PhoneLookup.PHOTO_THUMBNAIL_URI), null, null, null
+                          )?.use { c ->
+                              if (c.moveToFirst()) {
+                                  val s = c.getString(0)
+                                  if (!s.isNullOrEmpty()) {
+                                      app.contentResolver.openInputStream(Uri.parse(s))?.use { bmp = BitmapFactory.decodeStream(it) }
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
+                      }
+                      val result = bmp
+                      if (result != null) {
+                          synchronized(photos) { photos.put(number, result) }
+                      } else {
+                          missing.add(number)
+                      }
+                      pending.remove(number)
+                      if (result != null) main.post { done() }
+                  }
+              }
+          }
+
+          // آواتار مخاطب: عکس مخاطب، یا دایره رنگی با حرف اول نام، یا آدمک برای شماره‌های ناشناس
+          class AvatarView(ctx: Context) : View(ctx) {
+              private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val letterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.WHITE
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.DEFAULT_BOLD
+              }
+              private val clip = Path()
+              private val body = RectF()
+              private var number = ""
+              private var initial: String? = null
+              private var color = GRAY
+              private var photo: Bitmap? = null
+
+              companion object {
+                  private val GRAY = 0xFFA3A9B3.toInt()
+                  private val PALETTE = intArrayOf(
+                      0xFF5C6BC0.toInt(), 0xFF26A69A.toInt(), 0xFFEC407A.toInt(), 0xFFFF7043.toInt(),
+                      0xFF42A5F5.toInt(), 0xFF8D6E63.toInt(), 0xFF7E57C2.toInt(), 0xFF66BB6A.toInt(),
+                      0xFFFFA726.toInt(), 0xFF26C6DA.toInt(), 0xFFAB47BC.toInt(), 0xFF78909C.toInt()
+                  )
+              }
+
+              fun bind(name: String, address: String) {
+                  number = address
+                  val known = name.isNotBlank() && name != address
+                  val first = if (known) name.trim().firstOrNull { it.isLetter() } else null
+                  initial = first?.let { Character.toUpperCase(it).toString() }
+                  color = if (known) PALETTE[(name.hashCode() and 0x7fffffff) % PALETTE.size] else GRAY
+                  photo = if (known) AvatarStore.cached(address) else null
+                  if (known && photo == null) {
+                      AvatarStore.load(context, address) {
+                          if (number == address) {
+                              photo = AvatarStore.cached(address)
+                              invalidate()
+                          }
+                      }
+                  }
+                  invalidate()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val r = minOf(w, h) / 2f
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  val p = photo
+                  if (p != null) {
+                      val shader = BitmapShader(p, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                      val scale = maxOf(2f * r / p.width, 2f * r / p.height)
+                      val m = Matrix()
+                      m.setScale(scale, scale)
+                      m.postTranslate(cx - p.width * scale / 2f, cy - p.height * scale / 2f)
+                      shader.setLocalMatrix(m)
+                      fill.shader = shader
+                      canvas.drawCircle(cx, cy, r, fill)
+                      fill.shader = null
+                      return
+                  }
+                  fill.color = color
+                  canvas.drawCircle(cx, cy, r, fill)
+                  val letter = initial
+                  if (letter != null) {
+                      letterPaint.textSize = r * 0.9f
+                      val baseline = cy - (letterPaint.ascent() + letterPaint.descent()) / 2f
+                      canvas.drawText(letter, cx, baseline, letterPaint)
+                  } else {
+                      fill.color = Color.WHITE
+                      canvas.drawCircle(cx, cy - r * 0.2f, r * 0.3f, fill)
+                      clip.reset()
+                      clip.addCircle(cx, cy, r, Path.Direction.CW)
+                      canvas.save()
+                      canvas.clipPath(clip)
+                      body.set(cx - r * 0.66f, cy + r * 0.28f, cx + r * 0.66f, cy + r * 1.3f)
+                      canvas.drawOval(body, fill)
+                      canvas.restore()
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/PinchZoom.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.content.Context
+          import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.widget.FrameLayout
+
+          // زوم دو انگشتی روی یک لیست: فرزند را می‌پوشاند و فقط ضریب زوم را گزارش می‌کند
+          class PinchZoomLayout(
+              ctx: Context,
+              private val scaleCallback: (Float) -> Unit,
+              private val endCallback: () -> Unit
+          ) : FrameLayout(ctx) {
+              private val detector = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                  override fun onScale(d: ScaleGestureDetector): Boolean {
+                      scaleCallback(d.scaleFactor)
+                      return true
+                  }
+
+                  override fun onScaleEnd(d: ScaleGestureDetector) {
+                      endCallback()
+                  }
+              })
+
+              override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                  detector.onTouchEvent(ev)
+                  return super.dispatchTouchEvent(ev)
+              }
+
+              // با دو انگشت، لمس از لیست گرفته می‌شود تا اسکرول یا کلیک اتفاقی نشود
+              override fun onInterceptTouchEvent(ev: MotionEvent): Boolean =
+                  ev.pointerCount > 1 || detector.isInProgress
+
+              override fun onTouchEvent(ev: MotionEvent): Boolean = true
+          }
+          EOF
+
           cat > $J/Blocked.kt <<'EOF'
           package com.mohsenm.smsapp
 
@@ -2157,6 +2368,7 @@ jobs:
               private lateinit var searchBtn: TextView
               private lateinit var searchEt: EditText
               private val adapter = ConvAdapter()
+              private var listScale = 1f
               private var askedPerms = false
               private var loadSeq = 0
               private var query = ""
@@ -2330,6 +2542,7 @@ jobs:
                   }
                   root.addView(banner)
 
+                  listScale = getSharedPreferences("appearance", MODE_PRIVATE).getFloat("list_scale", 1f)
                   list = ListView(this).apply {
                       divider = ColorDrawable(0xFFEEEEEE.toInt())
                       dividerHeight = 1
@@ -2349,7 +2562,17 @@ jobs:
                           true
                       }
                   }
-                  root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  // زوم دو انگشتی روی فهرست مکالمه‌ها (اندازه متن ردیف‌ها)
+                  val zoomFrame = PinchZoomLayout(this, { f ->
+                      listScale = (listScale * f).coerceIn(0.8f, 1.6f)
+                      adapter.notifyDataSetChanged()
+                  }, {
+                      getSharedPreferences("appearance", MODE_PRIVATE).edit().putFloat("list_scale", listScale).apply()
+                  })
+                  zoomFrame.addView(list, android.widget.FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                  ))
+                  root.addView(zoomFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
                   emptyTv = TextView(this).apply {
                       text = "پیامی وجود ندارد"
@@ -2357,7 +2580,9 @@ jobs:
                       setTextColor(Color.GRAY)
                       visibility = View.GONE
                   }
-                  root.addView(emptyTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  zoomFrame.addView(emptyTv, android.widget.FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                  ))
                   list.emptyView = emptyTv
 
                   // نوار پایین حالت انتخاب: بی‌صدا / حذف / بیشتر
@@ -2699,16 +2924,7 @@ jobs:
                   row.orientation = LinearLayout.HORIZONTAL
                   row.gravity = Gravity.CENTER_VERTICAL
                   row.setPadding(dp(16), dp(12), dp(16), dp(12))
-                  val avatar = TextView(this).apply {
-                      text = "●"
-                      textSize = 26f
-                      gravity = Gravity.CENTER
-                      setTextColor(0xFFAAAAAA.toInt())
-                      background = android.graphics.drawable.GradientDrawable().apply {
-                          shape = android.graphics.drawable.GradientDrawable.OVAL
-                          setColor(0xFFF0F0F0.toInt())
-                      }
-                  }
+                  val avatar = AvatarView(this)
                   row.addView(avatar, LinearLayout.LayoutParams(dp(54), dp(54)))
                   val content = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -2772,6 +2988,11 @@ jobs:
                       val snip = content.getChildAt(1) as TextView
                       val unread = row.getChildAt(2) as TextView
                       name.text = c.name
+                      (row.getChildAt(0) as AvatarView).bind(c.name, c.address)
+                      name.textSize = 16f * listScale
+                      snip.textSize = 14f * listScale
+                      date.textSize = 12f * listScale
+                      flags.textSize = 12f * listScale
                       flags.text = (if (Utils.inSet(this@MainActivity, "pinned", c.address)) "📌" else "") +
                               (if (Utils.inSet(this@MainActivity, "muted", c.address)) "🔕" else "")
                       name.setTypeface(null, if (c.unread > 0) Typeface.BOLD else Typeface.NORMAL)
@@ -2859,6 +3080,7 @@ jobs:
               private var selectMode = false
               private val selectedMsgs = LinkedHashSet<Long>()
               private var contactTitle = ""
+              private var chatSp = 15f
               private lateinit var titleTv: TextView
               private lateinit var bottomInput: LinearLayout
               private lateinit var selectBar: LinearLayout
@@ -2883,7 +3105,8 @@ jobs:
                           backSwipeStartX = event.x
                           backSwipeStartY = event.y
                       }
-                      MotionEvent.ACTION_MOVE -> if (backSwipeTracking && !backSwipeTriggered) {
+                      MotionEvent.ACTION_POINTER_DOWN -> backSwipeTracking = false
+                      MotionEvent.ACTION_MOVE -> if (backSwipeTracking && !backSwipeTriggered && event.pointerCount == 1) {
                           val dx = event.x - backSwipeStartX
                           val dy = kotlin.math.abs(event.y - backSwipeStartY)
                           if (dx > dp(56) && dx > dy * 1.25f) {
@@ -2948,6 +3171,8 @@ jobs:
                       setTextColor(Color.BLACK)
                       setTypeface(null, Typeface.BOLD)
                   }
+                  val headAvatar = AvatarView(this).also { it.bind(contactTitle, address) }
+                  toolbar.addView(headAvatar, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(10) })
                   toolbar.addView(title, LinearLayout.LayoutParams(0, dp(48), 1f))
                   titleTv = title
                   val callContact = ImageView(this).apply {
@@ -3027,7 +3252,18 @@ jobs:
                       setOnItemClickListener { _, _, pos, _ -> if (selectMode && pos in msgs.indices) toggleMsg(msgs[pos].id) }
                       setBackgroundColor(0xFFFFFFFF.toInt())
                   }
-                  root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  // زوم دو انگشتی: همان مقدار «اندازه متن پیام‌ها» در تنظیمات را تغییر می‌دهد
+                  chatSp = getSharedPreferences("appearance", MODE_PRIVATE).getInt("text_size", 15).toFloat()
+                  val zoomFrame = PinchZoomLayout(this, { f ->
+                      chatSp = (chatSp * f).coerceIn(12f, 26f)
+                      adapter.notifyDataSetChanged()
+                  }, {
+                      getSharedPreferences("appearance", MODE_PRIVATE).edit().putInt("text_size", Math.round(chatSp)).apply()
+                  })
+                  zoomFrame.addView(list, android.widget.FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                  ))
+                  root.addView(zoomFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
                   counter = TextView(this).apply {
                       textSize = 12f
@@ -3126,6 +3362,7 @@ jobs:
                   getSystemService(NotificationManager::class.java).cancel(address.hashCode())
                   markRead()
                   applyBackground()
+                  chatSp = getSharedPreferences("appearance", MODE_PRIVATE).getInt("text_size", 15).toFloat()
                   load()
               }
 
@@ -3527,7 +3764,7 @@ jobs:
                       bubble.text = styled
                       if (highlighted.isNotEmpty()) bubble.movementMethod = LinkMovementMethod.getInstance()
                       val prefs = getSharedPreferences("appearance", MODE_PRIVATE)
-                      bubble.textSize = prefs.getInt("text_size", 15).toFloat()
+                      bubble.textSize = chatSp
                       bubble.typeface = when (prefs.getString("font", "sans")) {
                           "serif" -> Typeface.SERIF
                           "mono" -> Typeface.MONOSPACE
@@ -3613,7 +3850,7 @@ jobs:
                       wrap.addView(bubble, bp)
 
                       val meta = TextView(this@ChatActivity)
-                      meta.textSize = 11f
+                      meta.textSize = 11f * chatSp / 15f
                       meta.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
                       var status = Utils.fmtDate(m.date)
                       var color = Color.GRAY
