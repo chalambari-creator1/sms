@@ -180,6 +180,14 @@ jobs:
                       android:exported="false" />
 
                   <activity
+                      android:name=".BlockedActivity"
+                      android:exported="false" />
+
+                  <activity
+                      android:name=".MessageListActivity"
+                      android:exported="false" />
+
+                  <activity
                       android:name=".ChatActivity"
                       android:exported="true"
                       android:windowSoftInputMode="adjustResize">
@@ -230,6 +238,8 @@ jobs:
                   <receiver android:name=".SentReceiver" android:exported="false" />
                   <receiver android:name=".CopyReceiver" android:exported="false" />
                   <receiver android:name=".InlineReplyReceiver" android:exported="false" />
+                  <receiver android:name=".MarkReadReceiver" android:exported="false" />
+                  <receiver android:name=".DeleteReceiver" android:exported="false" />
               </application>
           </manifest>
           EOF
@@ -441,6 +451,21 @@ jobs:
                   }
               }
 
+              // ---- پیام‌های ستاره‌دار ----
+              fun isStarred(ctx: Context, id: Long): Boolean =
+                  (cp(ctx).getStringSet("starred", null) ?: emptySet<String>()).contains(id.toString())
+
+              fun toggleStar(ctx: Context, id: Long): Boolean {
+                  val set = HashSet<String>(cp(ctx).getStringSet("starred", null) ?: emptySet<String>())
+                  val added = set.add(id.toString())
+                  if (!added) set.remove(id.toString())
+                  cp(ctx).edit().putStringSet("starred", set).apply()
+                  return added
+              }
+
+              fun starIds(ctx: Context): List<Long> =
+                  (cp(ctx).getStringSet("starred", null) ?: emptySet<String>()).mapNotNull { it.toLongOrNull() }
+
               fun copy(ctx: Context, label: String, text: String) {
                   val cm = ctx.getSystemService(ClipboardManager::class.java)
                   cm.setPrimaryClip(ClipData.newPlainText(label, text))
@@ -533,6 +558,13 @@ jobs:
                   if (msgs.isEmpty()) return
                   val address = msgs[0].originatingAddress ?: return
                   val body = msgs.joinToString("") { it.messageBody ?: "" }
+                  if (BlockedStore.isBlocked(ctx, address)) {
+                      try {
+                          BlockedStore.add(ctx, address, body, System.currentTimeMillis())
+                      } catch (e: Exception) {
+                      }
+                      return
+                  }
                   val values = ContentValues().apply {
                       put(Telephony.Sms.ADDRESS, address)
                       put(Telephony.Sms.BODY, body)
@@ -542,11 +574,13 @@ jobs:
                       put(Telephony.Sms.SEEN, 0)
                       put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
                   }
+                  var msgId = -1L
                   try {
-                      ctx.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
+                      val uri = ctx.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
+                      msgId = uri?.lastPathSegment?.toLongOrNull() ?: -1L
                   } catch (e: Exception) {
                   }
-                  Notifier.show(ctx, address, body)
+                  Notifier.show(ctx, address, body, msgId)
               }
           }
 
@@ -599,6 +633,49 @@ jobs:
                   val code = intent.getStringExtra("code") ?: return
                   Utils.copy(ctx, "code", code)
                   Toast.makeText(ctx, "کد کپی شد", Toast.LENGTH_SHORT).show()
+              }
+          }
+
+          // دکمه «خوانده شد» در اعلان
+          class MarkReadReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  val address = intent.getStringExtra("address") ?: return
+                  val nid = intent.getIntExtra("notif_id", 0)
+                  val pending = goAsync()
+                  Thread {
+                      try {
+                          if (Utils.isDefault(ctx)) {
+                              val tid = Telephony.Threads.getOrCreateThreadId(ctx, address)
+                              val v = ContentValues()
+                              v.put(Telephony.Sms.READ, 1)
+                              v.put(Telephony.Sms.SEEN, 1)
+                              ctx.contentResolver.update(
+                                  Telephony.Sms.CONTENT_URI, v,
+                                  "thread_id=? AND read=0", arrayOf(tid.toString())
+                              )
+                          }
+                      } catch (e: Exception) {
+                      }
+                      ctx.getSystemService(android.app.NotificationManager::class.java).cancel(nid)
+                      pending.finish()
+                  }.start()
+              }
+          }
+
+          // دکمه «حذف» در اعلان: پیام به سطل زباله می‌رود (۱۰ روز قابل بازیابی)
+          class DeleteReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  val id = intent.getLongExtra("msg_id", -1L)
+                  val nid = intent.getIntExtra("notif_id", 0)
+                  val pending = goAsync()
+                  Thread {
+                      try {
+                          if (id >= 0 && Utils.isDefault(ctx)) Trash.moveMessages(ctx, listOf(id))
+                      } catch (e: Exception) {
+                      }
+                      ctx.getSystemService(android.app.NotificationManager::class.java).cancel(nid)
+                      pending.finish()
+                  }.start()
               }
           }
 
@@ -1201,6 +1278,577 @@ jobs:
           }
           EOF
 
+          cat > $J/AppMenu.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.StateListDrawable
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.LinearLayout
+          import android.widget.PopupWindow
+          import android.widget.TextView
+
+          // منوی بازشونده با گوشه‌های گرد، سایه و متن درشت (شبیه منوی اپ پیامک سامسونگ)
+          object AppMenu {
+              fun show(ctx: Context, anchor: View, items: List<Pair<String, () -> Unit>>) {
+                  val box = LinearLayout(ctx)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  box.setPadding(Utils.dp(ctx, 8), Utils.dp(ctx, 10), Utils.dp(ctx, 8), Utils.dp(ctx, 10))
+
+                  val popup = PopupWindow(box, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true)
+                  val bg = GradientDrawable()
+                  bg.setColor(Color.WHITE)
+                  bg.cornerRadius = Utils.dp(ctx, 26).toFloat()
+                  popup.setBackgroundDrawable(bg)
+                  popup.elevation = Utils.dp(ctx, 12).toFloat()
+                  popup.isOutsideTouchable = true
+
+                  for ((label, action) in items) {
+                      val tv = TextView(ctx)
+                      tv.text = label
+                      tv.textSize = 17f
+                      tv.setTextColor(0xFF1B1B1B.toInt())
+                      tv.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                      tv.minWidth = Utils.dp(ctx, 230)
+                      tv.setPadding(Utils.dp(ctx, 20), Utils.dp(ctx, 14), Utils.dp(ctx, 20), Utils.dp(ctx, 14))
+                      val pressed = GradientDrawable()
+                      pressed.setColor(0x14000000)
+                      pressed.cornerRadius = Utils.dp(ctx, 16).toFloat()
+                      val states = StateListDrawable()
+                      states.addState(intArrayOf(android.R.attr.state_pressed), pressed)
+                      states.addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+                      tv.background = states
+                      tv.setOnClickListener {
+                          popup.dismiss()
+                          action()
+                      }
+                      box.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  }
+
+                  val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                  box.measure(unspecified, unspecified)
+                  val w = box.measuredWidth
+                  val h = box.measuredHeight
+                  val loc = IntArray(2)
+                  anchor.getLocationOnScreen(loc)
+                  val screenH = ctx.resources.displayMetrics.heightPixels
+                  // اگر دکمه پایین صفحه است منو بالای آن باز می‌شود
+                  val yoff = if (loc[1] > screenH / 2) -(anchor.height + h) else 0
+                  popup.showAsDropDown(anchor, anchor.width - w, yoff)
+              }
+          }
+          EOF
+
+          cat > $J/Blocked.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+          import android.provider.Telephony
+
+          class BlockedMsg(val rowId: Long, val address: String, val body: String, val date: Long)
+
+          // شماره‌های مسدود و پیام‌هایی که از آن‌ها رسیده (در صندوق ورودی نمی‌آیند و اعلان هم ندارند)
+          object BlockedStore {
+              private class Db(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "blocked.db", null, 1) {
+                  override fun onCreate(db: SQLiteDatabase) {
+                      db.execSQL("CREATE TABLE blocked(_id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT, body TEXT, date INTEGER)")
+                  }
+
+                  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+              }
+
+              @Volatile
+              private var helper: Db? = null
+
+              private fun db(ctx: Context): SQLiteDatabase {
+                  val h = helper ?: synchronized(this) {
+                      helper ?: Db(ctx).also { helper = it }
+                  }
+                  return h.writableDatabase
+              }
+
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences("blocked_numbers", Context.MODE_PRIVATE)
+
+              fun isBlocked(ctx: Context, address: String): Boolean = prefs(ctx).contains(Utils.key(address))
+
+              fun block(ctx: Context, address: String) {
+                  prefs(ctx).edit().putString(Utils.key(address), address).apply()
+              }
+
+              fun unblock(ctx: Context, address: String) {
+                  prefs(ctx).edit().remove(Utils.key(address)).apply()
+              }
+
+              fun numbers(ctx: Context): List<String> = prefs(ctx).all.values.mapNotNull { it as? String }
+
+              fun add(ctx: Context, address: String, body: String, date: Long) {
+                  val v = ContentValues()
+                  v.put("address", address)
+                  v.put("body", body)
+                  v.put("date", date)
+                  db(ctx).insert("blocked", null, v)
+              }
+
+              fun list(ctx: Context): List<BlockedMsg> {
+                  val out = ArrayList<BlockedMsg>()
+                  val c = db(ctx).query("blocked", null, null, null, null, null, "date DESC")
+                  try {
+                      while (c.moveToNext()) {
+                          out.add(BlockedMsg(c.getLong(0), c.getString(1) ?: "", c.getString(2) ?: "", c.getLong(3)))
+                      }
+                  } finally {
+                      c.close()
+                  }
+                  return out
+              }
+
+              fun delete(ctx: Context, ids: List<Long>) {
+                  val d = db(ctx)
+                  for (id in ids) d.delete("blocked", "_id=?", arrayOf(id.toString()))
+              }
+
+              // بازگرداندن پیام به صندوق ورودی (فقط وقتی برنامه پیامک پیش‌فرض است)
+              fun restore(ctx: Context, ids: List<Long>): Int {
+                  var n = 0
+                  val d = db(ctx)
+                  for (id in ids) {
+                      val c = d.query("blocked", null, "_id=?", arrayOf(id.toString()), null, null, null)
+                      try {
+                          if (c.moveToFirst()) {
+                              val address = c.getString(1) ?: ""
+                              val v = ContentValues()
+                              v.put(Telephony.Sms.ADDRESS, address)
+                              v.put(Telephony.Sms.BODY, c.getString(2) ?: "")
+                              v.put(Telephony.Sms.DATE, c.getLong(3))
+                              v.put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+                              v.put(Telephony.Sms.READ, 0)
+                              v.put(Telephony.Sms.SEEN, 0)
+                              v.put(Telephony.Sms.THREAD_ID, Telephony.Threads.getOrCreateThreadId(ctx, address))
+                              if (ctx.contentResolver.insert(Telephony.Sms.CONTENT_URI, v) != null) {
+                                  d.delete("blocked", "_id=?", arrayOf(id.toString()))
+                                  n++
+                              }
+                          }
+                      } catch (e: Exception) {
+                      } finally {
+                          c.close()
+                      }
+                  }
+                  return n
+              }
+          }
+          EOF
+
+          cat > $J/BlockedActivity.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.os.Bundle
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class BlockedActivity : Activity() {
+              private val items = ArrayList<BlockedMsg>()
+              private val adapter = BAdapter()
+
+              private fun dp(v: Int) = Utils.dp(this, v)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Color.WHITE)
+                  root.layoutDirection = View.LAYOUT_DIRECTION_LTR
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.gravity = Gravity.CENTER_VERTICAL
+                  bar.setPadding(dp(8), dp(8), dp(16), dp(8))
+                  val back = TextView(this)
+                  back.text = "‹"
+                  back.textSize = 32f
+                  back.setTextColor(Color.BLACK)
+                  back.setPadding(dp(12), 0, dp(12), dp(4))
+                  back.setOnClickListener { finish() }
+                  bar.addView(back)
+                  val title = TextView(this)
+                  title.text = "پیام‌های مسدود"
+                  title.textSize = 20f
+                  title.setTextColor(Color.BLACK)
+                  title.setTypeface(null, Typeface.BOLD)
+                  bar.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val numbersBtn = TextView(this)
+                  numbersBtn.text = "شماره‌های مسدود"
+                  numbersBtn.textSize = 15f
+                  numbersBtn.setTextColor(0xFF1565C0.toInt())
+                  numbersBtn.setPadding(dp(10), dp(8), dp(4), dp(8))
+                  numbersBtn.setOnClickListener { showNumbers() }
+                  bar.addView(numbersBtn)
+                  root.addView(bar)
+
+                  val hint = TextView(this)
+                  hint.text = "پیام‌های شماره‌های مسدود اینجا جمع می‌شوند و اعلان نمی‌دهند. برای هر پیام لمس کنید."
+                  hint.textSize = 13f
+                  hint.setTextColor(0xFF888888.toInt())
+                  hint.setPadding(dp(20), dp(4), dp(20), dp(12))
+                  root.addView(hint)
+
+                  val list = ListView(this)
+                  list.divider = ColorDrawable(0xFFEEEEEE.toInt())
+                  list.dividerHeight = 1
+                  list.adapter = adapter
+                  list.setOnItemClickListener { _, _, pos, _ -> showActions(items[pos]) }
+                  root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  val emptyTv = TextView(this)
+                  emptyTv.text = "پیام مسدودی وجود ندارد"
+                  emptyTv.gravity = Gravity.CENTER
+                  emptyTv.setTextColor(Color.GRAY)
+                  emptyTv.visibility = View.GONE
+                  root.addView(emptyTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  list.emptyView = emptyTv
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  load()
+              }
+
+              private fun load() {
+                  Thread {
+                      val res: List<BlockedMsg> = try {
+                          BlockedStore.list(this)
+                      } catch (e: Exception) {
+                          emptyList()
+                      }
+                      runOnUiThread {
+                          items.clear()
+                          items.addAll(res)
+                          adapter.notifyDataSetChanged()
+                      }
+                  }.start()
+              }
+
+              private fun showActions(m: BlockedMsg) {
+                  val opts = arrayOf("بازگرداندن به صندوق", "حذف پیام", "رفع مسدودی شماره")
+                  AlertDialog.Builder(this)
+                      .setTitle(Utils.contactName(this, m.address))
+                      .setItems(opts) { _, which ->
+                          when (which) {
+                              0 -> {
+                                  if (!Utils.isDefault(this)) {
+                                      Toast.makeText(this, "برای بازگرداندن پیام، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                                  } else {
+                                      Thread {
+                                          val n = try {
+                                              BlockedStore.restore(this, listOf(m.rowId))
+                                          } catch (e: Exception) {
+                                              0
+                                          }
+                                          runOnUiThread {
+                                              Toast.makeText(this, if (n > 0) "پیام به صندوق برگشت" else "بازگردانی انجام نشد", Toast.LENGTH_SHORT).show()
+                                              load()
+                                          }
+                                      }.start()
+                                  }
+                              }
+                              1 -> {
+                                  Thread {
+                                      try {
+                                          BlockedStore.delete(this, listOf(m.rowId))
+                                      } catch (e: Exception) {
+                                      }
+                                      runOnUiThread { load() }
+                                  }.start()
+                              }
+                              2 -> {
+                                  BlockedStore.unblock(this, m.address)
+                                  Toast.makeText(this, "مسدودی شماره برداشته شد", Toast.LENGTH_SHORT).show()
+                              }
+                          }
+                      }
+                      .show()
+              }
+
+              private fun showNumbers() {
+                  val nums = BlockedStore.numbers(this)
+                  if (nums.isEmpty()) {
+                      Toast.makeText(this, "شماره‌ای مسدود نشده است", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("شماره‌های مسدود (برای رفع مسدودی لمس کنید)")
+                      .setItems(nums.toTypedArray()) { _, which ->
+                          BlockedStore.unblock(this, nums[which])
+                          Toast.makeText(this, "مسدودی شماره برداشته شد", Toast.LENGTH_SHORT).show()
+                      }
+                      .show()
+              }
+
+              private inner class BAdapter : BaseAdapter() {
+                  override fun getCount(): Int = items.size
+                  override fun getItem(position: Int): Any = items[position]
+                  override fun getItemId(position: Int): Long = items[position].rowId
+
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val m = items[position]
+                      val row = LinearLayout(this@BlockedActivity)
+                      row.orientation = LinearLayout.VERTICAL
+                      row.setPadding(dp(20), dp(12), dp(20), dp(12))
+                      val name = TextView(this@BlockedActivity)
+                      name.text = Utils.contactName(this@BlockedActivity, m.address)
+                      name.textSize = 16f
+                      name.setTextColor(Color.BLACK)
+                      name.setTypeface(null, Typeface.BOLD)
+                      val body = TextView(this@BlockedActivity)
+                      body.text = m.body
+                      body.textSize = 14f
+                      body.setTextColor(0xFF555555.toInt())
+                      body.maxLines = 3
+                      body.ellipsize = TextUtils.TruncateAt.END
+                      val date = TextView(this@BlockedActivity)
+                      date.text = Utils.fmtDate(m.date)
+                      date.textSize = 12f
+                      date.setTextColor(0xFF999999.toInt())
+                      row.addView(name)
+                      row.addView(body)
+                      row.addView(date)
+                      return row
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/MessageListActivity.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.os.Bundle
+          import android.provider.Telephony
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MsgRow(val id: Long, val address: String, val body: String, val date: Long)
+
+          // mode = "starred": پیام‌های ستاره‌دار | mode = "config": پیام‌های اپراتور و سرویس‌ها
+          class MessageListActivity : Activity() {
+              private val rows = ArrayList<MsgRow>()
+              private val adapter = LAdapter()
+              private var mode = "starred"
+
+              private fun dp(v: Int) = Utils.dp(this, v)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  mode = intent.getStringExtra("mode") ?: "starred"
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Color.WHITE)
+                  root.layoutDirection = View.LAYOUT_DIRECTION_LTR
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.gravity = Gravity.CENTER_VERTICAL
+                  bar.setPadding(dp(8), dp(8), dp(16), dp(8))
+                  val back = TextView(this)
+                  back.text = "‹"
+                  back.textSize = 32f
+                  back.setTextColor(Color.BLACK)
+                  back.setPadding(dp(12), 0, dp(12), dp(4))
+                  back.setOnClickListener { finish() }
+                  bar.addView(back)
+                  val title = TextView(this)
+                  title.text = if (mode == "starred") "پیام‌های ستاره‌دار" else "پیام‌های پیکربندی"
+                  title.textSize = 20f
+                  title.setTextColor(Color.BLACK)
+                  title.setTypeface(null, Typeface.BOLD)
+                  bar.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(bar)
+
+                  val hint = TextView(this)
+                  hint.text = if (mode == "starred") "برای باز کردن گفتگو لمس کنید؛ برای برداشتن ستاره، لمس طولانی کنید."
+                  else "پیام‌های اپراتور و سرویس‌ها (فرستنده‌های متنی یا شماره‌های کوتاه) اینجا جمع می‌شوند."
+                  hint.textSize = 13f
+                  hint.setTextColor(0xFF888888.toInt())
+                  hint.setPadding(dp(20), dp(4), dp(20), dp(12))
+                  root.addView(hint)
+
+                  val list = ListView(this)
+                  list.divider = ColorDrawable(0xFFEEEEEE.toInt())
+                  list.dividerHeight = 1
+                  list.adapter = adapter
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      startActivity(Intent(this, ChatActivity::class.java).putExtra("address", rows[pos].address))
+                  }
+                  list.setOnItemLongClickListener { _, _, pos, _ ->
+                      if (mode == "starred") confirmUnstar(rows[pos])
+                      true
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  val emptyTv = TextView(this)
+                  emptyTv.text = if (mode == "starred") "پیامی ستاره‌دار نشده است.\nداخل گفتگو روی یک پیام بزنید و «ستاره‌دار کردن» را انتخاب کنید."
+                  else "پیام سرویس یا پیکربندی پیدا نشد."
+                  emptyTv.gravity = Gravity.CENTER
+                  emptyTv.setPadding(dp(30), 0, dp(30), 0)
+                  emptyTv.setTextColor(Color.GRAY)
+                  emptyTv.visibility = View.GONE
+                  root.addView(emptyTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  list.emptyView = emptyTv
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  load()
+              }
+
+              private fun load() {
+                  Thread {
+                      val res: List<MsgRow> = try {
+                          if (mode == "starred") queryStarred() else queryConfig()
+                      } catch (e: Exception) {
+                          emptyList()
+                      }
+                      runOnUiThread {
+                          rows.clear()
+                          rows.addAll(res)
+                          adapter.notifyDataSetChanged()
+                      }
+                  }.start()
+              }
+
+              private fun confirmUnstar(r: MsgRow) {
+                  AlertDialog.Builder(this)
+                      .setTitle("برداشتن ستاره")
+                      .setMessage("ستاره این پیام برداشته شود؟")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("برداشتن") { _, _ ->
+                          Utils.toggleStar(this, r.id)
+                          Toast.makeText(this, "ستاره برداشته شد", Toast.LENGTH_SHORT).show()
+                          load()
+                      }
+                      .show()
+              }
+
+              private fun queryStarred(): List<MsgRow> {
+                  val ids = Utils.starIds(this)
+                  val out = ArrayList<MsgRow>()
+                  for (chunk in ids.chunked(400)) {
+                      val sel = "_id IN (" + chunk.joinToString(",") { "?" } + ")"
+                      contentResolver.query(
+                          Telephony.Sms.CONTENT_URI,
+                          arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
+                          sel, chunk.map { it.toString() }.toTypedArray(), null
+                      )?.use {
+                          while (it.moveToNext()) {
+                              out.add(MsgRow(it.getLong(0), it.getString(1) ?: "", it.getString(2) ?: "", it.getLong(3)))
+                          }
+                      }
+                  }
+                  out.sortByDescending { it.date }
+                  return out
+              }
+
+              // فرستنده متنی (مثل نام اپراتور) یا شماره کوتاه (حداکثر ۶ رقم)
+              private fun isService(addr: String): Boolean {
+                  if (addr.any { it.isLetter() }) return true
+                  val digits = addr.filter { it.isDigit() }
+                  return digits.length in 1..6
+              }
+
+              private fun queryConfig(): List<MsgRow> {
+                  val out = ArrayList<MsgRow>()
+                  contentResolver.query(
+                      Telephony.Sms.CONTENT_URI,
+                      arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
+                      "type=?", arrayOf(Telephony.Sms.MESSAGE_TYPE_INBOX.toString()), "date DESC"
+                  )?.use {
+                      while (out.size < 300 && it.moveToNext()) {
+                          val addr = it.getString(1) ?: ""
+                          if (isService(addr)) {
+                              out.add(MsgRow(it.getLong(0), addr, it.getString(2) ?: "", it.getLong(3)))
+                          }
+                      }
+                  }
+                  return out
+              }
+
+              private inner class LAdapter : BaseAdapter() {
+                  override fun getCount(): Int = rows.size
+                  override fun getItem(position: Int): Any = rows[position]
+                  override fun getItemId(position: Int): Long = rows[position].id
+
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val r = rows[position]
+                      val row = LinearLayout(this@MessageListActivity)
+                      row.orientation = LinearLayout.VERTICAL
+                      row.setPadding(dp(20), dp(12), dp(20), dp(12))
+                      val name = TextView(this@MessageListActivity)
+                      name.text = Utils.contactName(this@MessageListActivity, r.address)
+                      name.textSize = 16f
+                      name.setTextColor(Color.BLACK)
+                      name.setTypeface(null, Typeface.BOLD)
+                      val body = TextView(this@MessageListActivity)
+                      body.text = r.body
+                      body.textSize = 14f
+                      body.setTextColor(0xFF555555.toInt())
+                      body.maxLines = 3
+                      body.ellipsize = TextUtils.TruncateAt.END
+                      val date = TextView(this@MessageListActivity)
+                      date.text = Utils.fmtDate(r.date)
+                      date.textSize = 12f
+                      date.setTextColor(0xFF999999.toInt())
+                      row.addView(name)
+                      row.addView(body)
+                      row.addView(date)
+                      return row
+                  }
+              }
+          }
+          EOF
+
           cat > $J/App.kt <<'EOF'
           package com.mohsenm.smsapp
 
@@ -1240,7 +1888,7 @@ jobs:
           object Notifier {
               const val KEY_REPLY = "sms_inline_reply"
 
-              fun show(ctx: Context, address: String, body: String) {
+              fun show(ctx: Context, address: String, body: String, msgId: Long = -1L) {
                   val prefs = ctx.getSharedPreferences("notifications", Context.MODE_PRIVATE)
                   if (Utils.inSet(ctx, "muted", address)) return
                   if (prefs.getBoolean("notifications_enabled", true).not()) return
@@ -1267,7 +1915,16 @@ jobs:
                       .setAutoCancel(true)
                       .setCategory(Notification.CATEGORY_MESSAGE)
                       .setPriority(Notification.PRIORITY_HIGH)
-                  if (prefs.getBoolean("inline_reply", true)) {
+
+                  // اندروید حداکثر ۳ دکمه نشان می‌دهد:
+                  // پیام حاوی کد: کپی کد، خوانده شد، حذف | پیام معمولی: پاسخ، خوانده شد، حذف
+                  val code = if (prefs.getBoolean("copy_code_action", true)) Utils.findCode(body) else null
+                  if (code != null) {
+                      val ci = Intent(ctx, CopyReceiver::class.java).putExtra("code", code)
+                      val cpi = PendingIntent.getBroadcast(ctx, id + 200000, ci,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                      b.addAction(android.R.drawable.ic_menu_edit, "کپی کد $code", cpi)
+                  } else if (prefs.getBoolean("inline_reply", true)) {
                       val replyIntent = Intent(ctx, InlineReplyReceiver::class.java).putExtra("address", address)
                       val replyPi = PendingIntent.getBroadcast(ctx, id + 100000, replyIntent,
                           PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -1275,14 +1932,21 @@ jobs:
                       b.addAction(Notification.Action.Builder(android.R.drawable.ic_menu_send, "پاسخ", replyPi)
                           .addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build())
                   }
-                  if (prefs.getBoolean("copy_code_action", true)) {
-                      val code = Utils.findCode(body)
-                      if (code != null) {
-                          val ci = Intent(ctx, CopyReceiver::class.java).putExtra("code", code)
-                          val cpi = PendingIntent.getBroadcast(ctx, id + 200000, ci,
-                              PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-                          b.addAction(android.R.drawable.ic_menu_edit, "کپی کد $code", cpi)
-                      }
+
+                  val readIntent = Intent(ctx, MarkReadReceiver::class.java)
+                      .putExtra("address", address)
+                      .putExtra("notif_id", id)
+                  val readPi = PendingIntent.getBroadcast(ctx, id + 300000, readIntent,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  b.addAction(android.R.drawable.ic_menu_view, "خوانده شد", readPi)
+
+                  if (msgId >= 0) {
+                      val delIntent = Intent(ctx, DeleteReceiver::class.java)
+                          .putExtra("msg_id", msgId)
+                          .putExtra("notif_id", id)
+                      val delPi = PendingIntent.getBroadcast(ctx, id + 400000, delIntent,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                      b.addAction(android.R.drawable.ic_menu_delete, "حذف", delPi)
                   }
                   nm.notify(id, b.build())
               }
@@ -1460,15 +2124,17 @@ jobs:
                       setTextColor(Color.BLACK)
                       setPadding(dp(8), dp(4), dp(4), dp(4))
                       setOnClickListener { v ->
-                          val menu = PopupMenu(this@MainActivity, v)
-                          menu.menu.add(0, 1, 0, "سطل زباله")
-                          menu.menu.add(0, 2, 1, "تنظیمات")
-                          menu.setOnMenuItemClickListener { item ->
-                              if (item.itemId == 1) startActivity(Intent(this@MainActivity, TrashActivity::class.java))
-                              else startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
-                              true
-                          }
-                          menu.show()
+                          AppMenu.show(this@MainActivity, v, listOf<Pair<String, () -> Unit>>(
+                              "پیام‌های ستاره‌دار" to {
+                                  startActivity(Intent(this@MainActivity, MessageListActivity::class.java).putExtra("mode", "starred"))
+                              },
+                              "پیام‌های مسدود" to { startActivity(Intent(this@MainActivity, BlockedActivity::class.java)) },
+                              "سطل زباله" to { startActivity(Intent(this@MainActivity, TrashActivity::class.java)) },
+                              "پیام‌های پیکربندی" to {
+                                  startActivity(Intent(this@MainActivity, MessageListActivity::class.java).putExtra("mode", "config"))
+                              },
+                              "تنظیمات" to { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+                          ))
                       }
                   }
                   bar.addView(settingsBtn)
@@ -1560,13 +2226,10 @@ jobs:
                   val moreItem = barItem(R.drawable.ic_more, "بیشتر") { anchor ->
                       val addrs = selectedAddresses()
                       val allPinned = addrs.isNotEmpty() && addrs.all { Utils.inSet(this, "pinned", it) }
-                      val menu = PopupMenu(this, anchor)
-                      menu.menu.add(0, 1, 0, if (allPinned) "برداشتن پین" else "پین کردن")
-                      menu.setOnMenuItemClickListener {
-                          toggleSelected("pinned")
-                          true
-                      }
-                      menu.show()
+                      AppMenu.show(this, anchor, listOf<Pair<String, () -> Unit>>(
+                          (if (allPinned) "برداشتن پین" else "پین کردن") to { toggleSelected("pinned") },
+                          "مسدود کردن شماره" to { blockSelected() }
+                      ))
                   }
                   selectionBar.addView(muteItem, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                   selectionBar.addView(deleteItem, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1747,6 +2410,21 @@ jobs:
 
               private fun selectedAddresses(): List<String> =
                   items.filter { selectedThreads.contains(it.threadId) }.map { it.address }
+
+              private fun blockSelected() {
+                  val addrs = selectedAddresses().distinctBy { Utils.key(it) }
+                  if (addrs.isEmpty()) return
+                  AlertDialog.Builder(this)
+                      .setTitle("مسدود کردن")
+                      .setMessage("پیام‌های جدید این ${addrs.size} شماره دیگر اعلان نمی‌دهند و در «پیام‌های مسدود» جمع می‌شوند. مسدود شوند؟")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("مسدود کن") { _, _ ->
+                          addrs.forEach { BlockedStore.block(this, it) }
+                          Toast.makeText(this, "مسدود شد", Toast.LENGTH_SHORT).show()
+                          clearSelection()
+                      }
+                      .show()
+              }
 
               // name = "pinned" یا "muted": اگر همه روشن‌اند خاموش می‌کند، وگرنه همه را روشن می‌کند
               private fun toggleSelected(name: String) {
@@ -2162,29 +2840,31 @@ jobs:
                       setPadding(dp(12), dp(4), dp(12), dp(4))
                       contentDescription = "تنظیمات نمایش"
                       setOnClickListener { view ->
-                          val menu = PopupMenu(this@ChatActivity, view)
-                          menu.menu.add(0, 1, 0, "تنظیمات نمایش")
-                          menu.menu.add(0, 2, 1, "حذف کل مکالمه")
-                          menu.menu.add(0, 3, 2, if (Utils.inSet(this@ChatActivity, "muted", address)) "فعال کردن صدا" else "بی‌صدا کردن")
-                          menu.menu.add(0, 4, 3, if (Utils.inSet(this@ChatActivity, "pinned", address)) "برداشتن پین" else "پین کردن")
-                          menu.menu.add(0, 5, 4, "پس‌زمینه این گفتگو")
-                          menu.setOnMenuItemClickListener { item ->
-                              when (item.itemId) {
-                                  1 -> startActivity(Intent(this@ChatActivity, SettingsActivity::class.java))
-                                  2 -> confirmDeleteConversation()
-                                  3 -> {
-                                      val on = Utils.toggle(this@ChatActivity, "muted", address)
-                                      Toast.makeText(this@ChatActivity, if (on) "بی‌صدا شد" else "صدا فعال شد", Toast.LENGTH_SHORT).show()
+                          val muted = Utils.inSet(this@ChatActivity, "muted", address)
+                          val pinned = Utils.inSet(this@ChatActivity, "pinned", address)
+                          val blocked = BlockedStore.isBlocked(this@ChatActivity, address)
+                          AppMenu.show(this@ChatActivity, view, listOf<Pair<String, () -> Unit>>(
+                              (if (muted) "فعال کردن صدا" else "بی‌صدا کردن") to {
+                                  val on = Utils.toggle(this@ChatActivity, "muted", address)
+                                  Toast.makeText(this@ChatActivity, if (on) "بی‌صدا شد" else "صدا فعال شد", Toast.LENGTH_SHORT).show()
+                              },
+                              (if (pinned) "برداشتن پین" else "پین کردن") to {
+                                  val on = Utils.toggle(this@ChatActivity, "pinned", address)
+                                  Toast.makeText(this@ChatActivity, if (on) "پین شد" else "پین برداشته شد", Toast.LENGTH_SHORT).show()
+                              },
+                              "پس‌زمینه این گفتگو" to { pickBackground() },
+                              (if (blocked) "رفع مسدودی شماره" else "مسدود کردن شماره") to {
+                                  if (blocked) {
+                                      BlockedStore.unblock(this@ChatActivity, address)
+                                      Toast.makeText(this@ChatActivity, "مسدودی شماره برداشته شد", Toast.LENGTH_SHORT).show()
+                                  } else {
+                                      BlockedStore.block(this@ChatActivity, address)
+                                      Toast.makeText(this@ChatActivity, "مسدود شد؛ پیام‌های جدید در «پیام‌های مسدود» جمع می‌شوند", Toast.LENGTH_LONG).show()
                                   }
-                                  4 -> {
-                                      val on = Utils.toggle(this@ChatActivity, "pinned", address)
-                                      Toast.makeText(this@ChatActivity, if (on) "پین شد" else "پین برداشته شد", Toast.LENGTH_SHORT).show()
-                                  }
-                                  5 -> pickBackground()
-                              }
-                              true
-                          }
-                          menu.show()
+                              },
+                              "تنظیمات نمایش" to { startActivity(Intent(this@ChatActivity, SettingsActivity::class.java)) },
+                              "حذف کل مکالمه" to { confirmDeleteConversation() }
+                          ))
                       }
                   }
                   toolbar.addView(settings)
@@ -2678,7 +3358,8 @@ jobs:
                       bubble.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
                       bubble.maxWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
                       val openMessageMenu = {
-                          val options = arrayOf("کپی متن پیام", "کپی کد / شماره", "کپی همه پیام‌های گفتگو", "حذف این پیام")
+                          val starred = Utils.isStarred(this@ChatActivity, m.id)
+                          val options = arrayOf("کپی متن پیام", "کپی کد / شماره", "کپی همه پیام‌های گفتگو", if (starred) "برداشتن ستاره" else "ستاره‌دار کردن", "حذف این پیام")
                           android.app.AlertDialog.Builder(this@ChatActivity)
                               .setTitle("مدیریت پیام")
                               .setItems(options) { _, which ->
@@ -2701,7 +3382,12 @@ jobs:
                                               Toast.makeText(this@ChatActivity, "همه پیام‌های گفتگو کپی شد", Toast.LENGTH_SHORT).show()
                                           }
                                       }
-                                      3 -> deleteMessage(m)
+                                      3 -> {
+                                          val on = Utils.toggleStar(this@ChatActivity, m.id)
+                                          Toast.makeText(this@ChatActivity, if (on) "ستاره‌دار شد" else "ستاره برداشته شد", Toast.LENGTH_SHORT).show()
+                                          notifyDataSetChanged()
+                                      }
+                                      4 -> deleteMessage(m)
                                   }
                               }.show()
                       }
@@ -2751,6 +3437,7 @@ jobs:
                           color = Color.RED
                       }
                       if (code != null) status = "کد آبی‌رنگ را لمس کنید تا کپی شود · " + status
+                      if (Utils.isStarred(this@ChatActivity, m.id)) status = "⭐ " + status
                       if (selectMode) status = (if (selectedMsgs.contains(m.id)) "☑ " else "☐ ") + status
                       meta.text = status
                       meta.setTextColor(color)
