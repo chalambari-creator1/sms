@@ -1445,7 +1445,7 @@ jobs:
                       }
                       row.addView(text, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                       val chevron = TextView(ctx).apply {
-                          text = "‹"
+                          this.text = "‹"
                           textSize = 24f
                           setTextColor(0xFFB0B7C3.toInt())
                           gravity = Gravity.CENTER
