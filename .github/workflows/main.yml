@@ -1281,54 +1281,72 @@ jobs:
           cat > $J/AppMenu.kt <<'EOF'
           package com.mohsenm.smsapp
 
+          import android.app.Dialog
           import android.content.Context
           import android.graphics.Color
+          import android.graphics.Typeface
           import android.graphics.drawable.ColorDrawable
           import android.graphics.drawable.GradientDrawable
           import android.graphics.drawable.StateListDrawable
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
+          import android.view.Window
           import android.widget.LinearLayout
           import android.widget.PopupWindow
           import android.widget.TextView
 
-          // منوی بازشونده با گوشه‌های گرد، سایه و متن درشت (شبیه منوی اپ پیامک سامسونگ)
+          // منوها و دیالوگ‌های گرد و شکیل (شبیه اپ پیامک سامسونگ): گوشه‌های گرد، سایه، متن درشت
           object AppMenu {
-              fun show(ctx: Context, anchor: View, items: List<Pair<String, () -> Unit>>) {
+              private fun rounded(ctx: Context, color: Int, radiusDp: Int): GradientDrawable {
+                  val bg = GradientDrawable()
+                  bg.setColor(color)
+                  bg.cornerRadius = Utils.dp(ctx, radiusDp).toFloat()
+                  return bg
+              }
+
+              // یک ردیف منو؛ گزینه‌های «حذف…» قرمز نمایش داده می‌شوند
+              private fun item(ctx: Context, label: String, onClick: () -> Unit): TextView {
+                  val tv = TextView(ctx)
+                  tv.text = label
+                  tv.textSize = 17f
+                  tv.setTextColor(if (label.startsWith("حذف")) 0xFFC62828.toInt() else 0xFF1B1B1B.toInt())
+                  tv.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                  tv.minWidth = Utils.dp(ctx, 230)
+                  tv.setPadding(Utils.dp(ctx, 20), Utils.dp(ctx, 14), Utils.dp(ctx, 20), Utils.dp(ctx, 14))
+                  val states = StateListDrawable()
+                  states.addState(intArrayOf(android.R.attr.state_pressed), rounded(ctx, 0x14000000, 16))
+                  states.addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+                  tv.background = states
+                  tv.setOnClickListener { onClick() }
+                  return tv
+              }
+
+              private fun column(ctx: Context): LinearLayout {
                   val box = LinearLayout(ctx)
                   box.orientation = LinearLayout.VERTICAL
                   box.layoutDirection = View.LAYOUT_DIRECTION_RTL
                   box.setPadding(Utils.dp(ctx, 8), Utils.dp(ctx, 10), Utils.dp(ctx, 8), Utils.dp(ctx, 10))
+                  return box
+              }
 
+              private val rowParams = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+              )
+
+              // منوی بازشونده کنار یک دکمه
+              fun show(ctx: Context, anchor: View, items: List<Pair<String, () -> Unit>>) {
+                  val box = column(ctx)
                   val popup = PopupWindow(box, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true)
-                  val bg = GradientDrawable()
-                  bg.setColor(Color.WHITE)
-                  bg.cornerRadius = Utils.dp(ctx, 26).toFloat()
-                  popup.setBackgroundDrawable(bg)
+                  popup.setBackgroundDrawable(rounded(ctx, Color.WHITE, 26))
                   popup.elevation = Utils.dp(ctx, 12).toFloat()
                   popup.isOutsideTouchable = true
 
                   for ((label, action) in items) {
-                      val tv = TextView(ctx)
-                      tv.text = label
-                      tv.textSize = 17f
-                      tv.setTextColor(0xFF1B1B1B.toInt())
-                      tv.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                      tv.minWidth = Utils.dp(ctx, 230)
-                      tv.setPadding(Utils.dp(ctx, 20), Utils.dp(ctx, 14), Utils.dp(ctx, 20), Utils.dp(ctx, 14))
-                      val pressed = GradientDrawable()
-                      pressed.setColor(0x14000000)
-                      pressed.cornerRadius = Utils.dp(ctx, 16).toFloat()
-                      val states = StateListDrawable()
-                      states.addState(intArrayOf(android.R.attr.state_pressed), pressed)
-                      states.addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
-                      tv.background = states
-                      tv.setOnClickListener {
+                      box.addView(item(ctx, label) {
                           popup.dismiss()
                           action()
-                      }
-                      box.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                      }, rowParams)
                   }
 
                   val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
@@ -1341,6 +1359,42 @@ jobs:
                   // اگر دکمه پایین صفحه است منو بالای آن باز می‌شود
                   val yoff = if (loc[1] > screenH / 2) -(anchor.height + h) else 0
                   popup.showAsDropDown(anchor, anchor.width - w, yoff)
+              }
+
+              // دیالوگ وسط صفحه با عنوان و گزینه‌ها (مثل «مدیریت پیام»)
+              fun showDialog(ctx: Context, title: String, items: List<Pair<String, () -> Unit>>) {
+                  val dialog = Dialog(ctx)
+                  dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                  val box = column(ctx)
+                  box.setPadding(Utils.dp(ctx, 10), Utils.dp(ctx, 18), Utils.dp(ctx, 10), Utils.dp(ctx, 12))
+
+                  val titleTv = TextView(ctx)
+                  titleTv.text = title
+                  titleTv.textSize = 19f
+                  titleTv.setTypeface(null, Typeface.BOLD)
+                  titleTv.setTextColor(0xFF111111.toInt())
+                  titleTv.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                  titleTv.setPadding(Utils.dp(ctx, 20), 0, Utils.dp(ctx, 20), Utils.dp(ctx, 10))
+                  box.addView(titleTv, rowParams)
+
+                  for ((label, action) in items) {
+                      box.addView(item(ctx, label) {
+                          dialog.dismiss()
+                          action()
+                      }, rowParams)
+                  }
+
+                  dialog.setContentView(box)
+                  val win = dialog.window
+                  if (win != null) {
+                      win.setBackgroundDrawable(rounded(ctx, Color.WHITE, 28))
+                      win.setDimAmount(0.45f)
+                      win.setLayout(
+                          (ctx.resources.displayMetrics.widthPixels * 0.86).toInt(),
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                  }
+                  dialog.show()
               }
           }
           EOF
@@ -3359,37 +3413,34 @@ jobs:
                       bubble.maxWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
                       val openMessageMenu = {
                           val starred = Utils.isStarred(this@ChatActivity, m.id)
-                          val options = arrayOf("کپی متن پیام", "کپی کد / شماره", "کپی همه پیام‌های گفتگو", if (starred) "برداشتن ستاره" else "ستاره‌دار کردن", "حذف این پیام")
-                          android.app.AlertDialog.Builder(this@ChatActivity)
-                              .setTitle("مدیریت پیام")
-                              .setItems(options) { _, which ->
-                                  when (which) {
-                                      0 -> {
-                                          Utils.copy(this@ChatActivity, "sms", m.body)
-                                          Toast.makeText(this@ChatActivity, "متن پیام کپی شد", Toast.LENGTH_SHORT).show()
-                                      }
-                                      1 -> {
-                                          val found = Utils.findCode(m.body) ?: Regex("(?<!\\d)(?:\\d[\\s-]?){8,19}\\d(?!\\d)").find(m.body)?.value?.replace(Regex("[\\s-]"), "")
-                                          if (found != null) {
-                                              Utils.copy(this@ChatActivity, "code", found)
-                                              Toast.makeText(this@ChatActivity, "کد $found کپی شد", Toast.LENGTH_SHORT).show()
-                                          } else Toast.makeText(this@ChatActivity, "کد مشخصی در پیام پیدا نشد", Toast.LENGTH_SHORT).show()
-                                      }
-                                      2 -> {
-                                          val allText = msgs.joinToString("\n\n") { it.body }
-                                          if (allText.isNotBlank()) {
-                                              Utils.copy(this@ChatActivity, "conversation", allText)
-                                              Toast.makeText(this@ChatActivity, "همه پیام‌های گفتگو کپی شد", Toast.LENGTH_SHORT).show()
-                                          }
-                                      }
-                                      3 -> {
-                                          val on = Utils.toggleStar(this@ChatActivity, m.id)
-                                          Toast.makeText(this@ChatActivity, if (on) "ستاره‌دار شد" else "ستاره برداشته شد", Toast.LENGTH_SHORT).show()
-                                          notifyDataSetChanged()
-                                      }
-                                      4 -> deleteMessage(m)
+                          AppMenu.showDialog(this@ChatActivity, "مدیریت پیام", listOf<Pair<String, () -> Unit>>(
+                              "کپی متن پیام" to {
+                                  Utils.copy(this@ChatActivity, "sms", m.body)
+                                  Toast.makeText(this@ChatActivity, "متن پیام کپی شد", Toast.LENGTH_SHORT).show()
+                              },
+                              "کپی کد / شماره" to {
+                                  val found = Utils.findCode(m.body) ?: Regex("(?<!\\d)(?:\\d[\\s-]?){8,19}\\d(?!\\d)").find(m.body)?.value?.replace(Regex("[\\s-]"), "")
+                                  if (found != null) {
+                                      Utils.copy(this@ChatActivity, "code", found)
+                                      Toast.makeText(this@ChatActivity, "کد $found کپی شد", Toast.LENGTH_SHORT).show()
+                                  } else {
+                                      Toast.makeText(this@ChatActivity, "کد مشخصی در پیام پیدا نشد", Toast.LENGTH_SHORT).show()
                                   }
-                              }.show()
+                              },
+                              "کپی همه پیام‌های گفتگو" to {
+                                  val allText = msgs.joinToString("\n\n") { it.body }
+                                  if (allText.isNotBlank()) {
+                                      Utils.copy(this@ChatActivity, "conversation", allText)
+                                      Toast.makeText(this@ChatActivity, "همه پیام‌های گفتگو کپی شد", Toast.LENGTH_SHORT).show()
+                                  }
+                              },
+                              (if (starred) "برداشتن ستاره" else "ستاره‌دار کردن") to {
+                                  val on = Utils.toggleStar(this@ChatActivity, m.id)
+                                  Toast.makeText(this@ChatActivity, if (on) "ستاره‌دار شد" else "ستاره برداشته شد", Toast.LENGTH_SHORT).show()
+                                  notifyDataSetChanged()
+                              },
+                              "حذف این پیام" to { deleteMessage(m) }
+                          ))
                       }
                       // لمس کد فقط همان کد را کپی می‌کند؛ لمس سایر بخش‌های پیام منو را باز می‌کند.
                       bubble.setOnTouchListener { _, event ->
