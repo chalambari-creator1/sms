@@ -130,6 +130,20 @@ jobs:
           </vector>
           EOF
 
+          cat > $P/app/src/main/res/drawable/ic_restore.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M13,3c-4.97,0 -9,4.03 -9,9H1l3.89,3.89 0.07,0.14L9,12H6c0,-3.87 3.13,-7 7,-7s7,3.13 7,7 -3.13,7 -7,7c-1.93,0 -3.68,-0.79 -4.94,-2.06l-1.42,1.42C8.27,19.99 10.51,21 13,21c4.97,0 9,-4.03 9,-9s-4.03,-9 -9,-9zM12,8v5l4.25,2.52 0.77,-1.28 -3.52,-2.09V8z" />
+          </vector>
+          EOF
+
+          cat > $P/app/src/main/res/drawable/ic_bell.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.9,2 2,2zM18,16v-5c0,-3.1 -1.6,-5.6 -4.5,-6.3V4c0,-0.8 -0.7,-1.5 -1.5,-1.5S10.5,3.2 10.5,4v0.7C7.6,5.4 6,7.9 6,11v5l-2,2v1h16v-1l-2,-2z" />
+          </vector>
+          EOF
+
           cat > $P/app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -159,6 +173,10 @@ jobs:
 
                   <activity
                       android:name=".SettingsActivity"
+                      android:exported="false" />
+
+                  <activity
+                      android:name=".TrashActivity"
                       android:exported="false" />
 
                   <activity
@@ -391,6 +409,38 @@ jobs:
                   e.apply()
               }
 
+              fun getBgImage(ctx: Context, address: String): String? =
+                  cp(ctx).getString("bgimg_" + key(address), null)
+
+              fun setBgImage(ctx: Context, address: String, uri: String?) {
+                  val e = cp(ctx).edit()
+                  if (uri == null) e.remove("bgimg_" + key(address)) else e.putString("bgimg_" + key(address), uri)
+                  e.apply()
+              }
+
+              // عکس را به اندازه صفحه برش می‌دهد (center-crop) تا کشیده نشود
+              fun loadBitmap(ctx: Context, uri: Uri, tw: Int, th: Int): android.graphics.Bitmap? {
+                  return try {
+                      val bounds = android.graphics.BitmapFactory.Options()
+                      bounds.inJustDecodeBounds = true
+                      ctx.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                      var sample = 1
+                      while (bounds.outWidth / (sample * 2) >= tw && bounds.outHeight / (sample * 2) >= th) sample *= 2
+                      val opts = android.graphics.BitmapFactory.Options()
+                      opts.inSampleSize = sample
+                      val bmp = ctx.contentResolver.openInputStream(uri)?.use {
+                          android.graphics.BitmapFactory.decodeStream(it, null, opts)
+                      } ?: return null
+                      val scale = maxOf(tw.toFloat() / bmp.width, th.toFloat() / bmp.height)
+                      val sw = (bmp.width * scale).toInt().coerceAtLeast(tw)
+                      val sh = (bmp.height * scale).toInt().coerceAtLeast(th)
+                      val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, sw, sh, true)
+                      android.graphics.Bitmap.createBitmap(scaled, (sw - tw) / 2, (sh - th) / 2, tw, th)
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
               fun copy(ctx: Context, label: String, text: String) {
                   val cm = ctx.getSystemService(ClipboardManager::class.java)
                   cm.setPrimaryClip(ClipData.newPlainText(label, text))
@@ -572,6 +622,471 @@ jobs:
           }
           EOF
 
+          cat > $J/Trash.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+          import android.net.Uri
+          import android.provider.Telephony
+
+          class TrashItem(
+              val rowId: Long,
+              val address: String,
+              val body: String,
+              val date: Long,
+              val type: Int,
+              val deletedAt: Long
+          )
+
+          // سطل زباله: پیام‌های حذف‌شده ۱۰ روز اینجا می‌مانند و بعد برای همیشه پاک می‌شوند
+          object Trash {
+              const val KEEP_MS = 10L * 24L * 60L * 60L * 1000L
+              private const val DAY_MS = 24L * 60L * 60L * 1000L
+
+              private class Db(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "trash.db", null, 1) {
+                  override fun onCreate(db: SQLiteDatabase) {
+                      db.execSQL(
+                          "CREATE TABLE trash(_id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                              "address TEXT, body TEXT, date INTEGER, type INTEGER, deleted_at INTEGER)"
+                      )
+                  }
+
+                  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+              }
+
+              @Volatile
+              private var helper: Db? = null
+
+              private fun db(ctx: Context): SQLiteDatabase {
+                  val h = helper ?: synchronized(this) {
+                      helper ?: Db(ctx).also { helper = it }
+                  }
+                  return h.writableDatabase
+              }
+
+              // پیام‌های مطابق شرط را در سطل کپی می‌کند و شناسه ردیف‌ها را برمی‌گرداند
+              private fun copyToTrash(ctx: Context, selection: String, args: Array<String>): List<Long> {
+                  val d = db(ctx)
+                  val now = System.currentTimeMillis()
+                  val rows = ArrayList<Long>()
+                  val c = ctx.contentResolver.query(
+                      Telephony.Sms.CONTENT_URI,
+                      arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.TYPE),
+                      selection, args, null
+                  ) ?: return rows
+                  d.beginTransaction()
+                  try {
+                      while (c.moveToNext()) {
+                          val v = ContentValues()
+                          v.put("address", c.getString(0) ?: "")
+                          v.put("body", c.getString(1) ?: "")
+                          v.put("date", c.getLong(2))
+                          v.put("type", c.getInt(3))
+                          v.put("deleted_at", now)
+                          rows.add(d.insert("trash", null, v))
+                      }
+                      d.setTransactionSuccessful()
+                  } finally {
+                      d.endTransaction()
+                      c.close()
+                  }
+                  return rows
+              }
+
+              private fun dropRows(ctx: Context, rows: List<Long>) {
+                  val d = db(ctx)
+                  for (r in rows) d.delete("trash", "_id=?", arrayOf(r.toString()))
+              }
+
+              // چند پیام مشخص را به سطل منتقل می‌کند؛ تعداد پیام‌های حذف‌شده را برمی‌گرداند
+              fun moveMessages(ctx: Context, ids: List<Long>): Int {
+                  var n = 0
+                  for (chunk in ids.chunked(400)) {
+                      val sel = "_id IN (" + chunk.joinToString(",") { "?" } + ")"
+                      val args = chunk.map { it.toString() }.toTypedArray()
+                      val rows = copyToTrash(ctx, sel, args)
+                      val cnt = ctx.contentResolver.delete(Telephony.Sms.CONTENT_URI, sel, args)
+                      if (cnt <= 0) dropRows(ctx, rows)
+                      n += cnt
+                  }
+                  return n
+              }
+
+              // کل یک مکالمه را به سطل منتقل می‌کند
+              fun moveThread(ctx: Context, threadId: Long): Int {
+                  val rows = copyToTrash(ctx, "thread_id=?", arrayOf(threadId.toString()))
+                  val cnt = ctx.contentResolver.delete(Uri.parse("content://mms-sms/conversations/$threadId"), null, null)
+                  if (cnt <= 0) dropRows(ctx, rows)
+                  return cnt
+              }
+
+              fun purge(ctx: Context) {
+                  db(ctx).delete("trash", "deleted_at < ?", arrayOf((System.currentTimeMillis() - KEEP_MS).toString()))
+              }
+
+              fun list(ctx: Context): List<TrashItem> {
+                  purge(ctx)
+                  val out = ArrayList<TrashItem>()
+                  val c = db(ctx).query("trash", null, null, null, null, null, "deleted_at DESC, date DESC")
+                  try {
+                      while (c.moveToNext()) {
+                          out.add(
+                              TrashItem(
+                                  c.getLong(0), c.getString(1) ?: "", c.getString(2) ?: "",
+                                  c.getLong(3), c.getInt(4), c.getLong(5)
+                              )
+                          )
+                      }
+                  } finally {
+                      c.close()
+                  }
+                  return out
+              }
+
+              fun daysLeft(item: TrashItem): Int {
+                  val left = item.deletedAt + KEEP_MS - System.currentTimeMillis()
+                  return ((left + DAY_MS - 1) / DAY_MS).toInt().coerceAtLeast(0)
+              }
+
+              // بازگرداندن پیام‌ها به صندوق پیامک (فقط وقتی برنامه پیامک پیش‌فرض است کار می‌کند)
+              fun restore(ctx: Context, ids: List<Long>): Int {
+                  var n = 0
+                  val d = db(ctx)
+                  for (id in ids) {
+                      val c = d.query("trash", null, "_id=?", arrayOf(id.toString()), null, null, null)
+                      try {
+                          if (c.moveToFirst()) {
+                              val address = c.getString(1) ?: ""
+                              val v = ContentValues()
+                              v.put(Telephony.Sms.ADDRESS, address)
+                              v.put(Telephony.Sms.BODY, c.getString(2) ?: "")
+                              v.put(Telephony.Sms.DATE, c.getLong(3))
+                              v.put(Telephony.Sms.TYPE, c.getInt(4))
+                              v.put(Telephony.Sms.READ, 1)
+                              v.put(Telephony.Sms.SEEN, 1)
+                              v.put(Telephony.Sms.THREAD_ID, Telephony.Threads.getOrCreateThreadId(ctx, address))
+                              if (ctx.contentResolver.insert(Telephony.Sms.CONTENT_URI, v) != null) {
+                                  d.delete("trash", "_id=?", arrayOf(id.toString()))
+                                  n++
+                              }
+                          }
+                      } catch (e: Exception) {
+                      } finally {
+                          c.close()
+                      }
+                  }
+                  return n
+              }
+
+              fun deleteForever(ctx: Context, ids: List<Long>) {
+                  dropRows(ctx, ids)
+              }
+
+              fun empty(ctx: Context) {
+                  db(ctx).delete("trash", null, null)
+              }
+          }
+          EOF
+
+          cat > $J/TrashActivity.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class TrashActivity : Activity() {
+              private val items = ArrayList<TrashItem>()
+              private val selected = LinkedHashSet<Long>()
+              private val adapter = TAdapter()
+              private lateinit var titleTv: TextView
+              private lateinit var emptyBtn: TextView
+              private lateinit var bottomBar: LinearLayout
+              private lateinit var emptyTv: TextView
+
+              private fun dp(v: Int) = Utils.dp(this, v)
+
+              private fun barItem(icon: Int, label: String, action: () -> Unit): LinearLayout {
+                  val item = LinearLayout(this)
+                  item.orientation = LinearLayout.VERTICAL
+                  item.gravity = Gravity.CENTER
+                  item.setPadding(0, dp(10), 0, dp(10))
+                  item.isClickable = true
+                  item.setOnClickListener { action() }
+                  val img = ImageView(this)
+                  img.setImageResource(icon)
+                  img.setColorFilter(Color.BLACK)
+                  item.addView(img, LinearLayout.LayoutParams(dp(26), dp(26)))
+                  val tv = TextView(this)
+                  tv.text = label
+                  tv.textSize = 12f
+                  tv.setTextColor(Color.BLACK)
+                  tv.gravity = Gravity.CENTER
+                  val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  lp.topMargin = dp(4)
+                  item.addView(tv, lp)
+                  return item
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Color.WHITE)
+                  root.layoutDirection = View.LAYOUT_DIRECTION_LTR
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.gravity = Gravity.CENTER_VERTICAL
+                  bar.setPadding(dp(8), dp(8), dp(16), dp(8))
+                  val back = TextView(this)
+                  back.text = "‹"
+                  back.textSize = 32f
+                  back.setTextColor(Color.BLACK)
+                  back.setPadding(dp(12), 0, dp(12), dp(4))
+                  back.setOnClickListener { onBackPressed() }
+                  bar.addView(back)
+                  titleTv = TextView(this)
+                  titleTv.text = "سطل زباله"
+                  titleTv.textSize = 20f
+                  titleTv.setTextColor(Color.BLACK)
+                  titleTv.setTypeface(null, Typeface.BOLD)
+                  bar.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  emptyBtn = TextView(this)
+                  emptyBtn.text = "خالی کردن"
+                  emptyBtn.textSize = 15f
+                  emptyBtn.setTextColor(0xFFC62828.toInt())
+                  emptyBtn.setPadding(dp(10), dp(8), dp(4), dp(8))
+                  emptyBtn.setOnClickListener { confirmEmpty() }
+                  bar.addView(emptyBtn)
+                  root.addView(bar)
+
+                  val hint = TextView(this)
+                  hint.text = "پیام‌های حذف‌شده تا ۱۰ روز در سطل می‌مانند و بعد از آن برای همیشه پاک می‌شوند."
+                  hint.textSize = 13f
+                  hint.setTextColor(0xFF888888.toInt())
+                  hint.setPadding(dp(20), dp(4), dp(20), dp(12))
+                  root.addView(hint)
+
+                  val list = ListView(this)
+                  list.divider = ColorDrawable(0xFFEEEEEE.toInt())
+                  list.dividerHeight = 1
+                  list.adapter = adapter
+                  list.setOnItemClickListener { _, _, pos, _ -> toggle(items[pos].rowId) }
+                  list.setOnItemLongClickListener { _, _, pos, _ ->
+                      toggle(items[pos].rowId)
+                      true
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  emptyTv = TextView(this)
+                  emptyTv.text = "سطل زباله خالی است"
+                  emptyTv.gravity = Gravity.CENTER
+                  emptyTv.setTextColor(Color.GRAY)
+                  emptyTv.visibility = View.GONE
+                  root.addView(emptyTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  list.emptyView = emptyTv
+
+                  bottomBar = LinearLayout(this)
+                  bottomBar.orientation = LinearLayout.HORIZONTAL
+                  bottomBar.setBackgroundColor(Color.WHITE)
+                  bottomBar.elevation = dp(8).toFloat()
+                  bottomBar.visibility = View.GONE
+                  bottomBar.addView(
+                      barItem(R.drawable.ic_restore, "بازیابی") { restoreSelected() },
+                      LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  )
+                  bottomBar.addView(
+                      barItem(R.drawable.ic_trash, "حذف دائمی") { confirmDeleteForever() },
+                      LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  )
+                  root.addView(bottomBar)
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  load()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (selected.isNotEmpty()) {
+                      selected.clear()
+                      updateUi()
+                  } else {
+                      super.onBackPressed()
+                  }
+              }
+
+              private fun toggle(id: Long) {
+                  if (!selected.add(id)) selected.remove(id)
+                  updateUi()
+              }
+
+              private fun updateUi() {
+                  val active = selected.isNotEmpty()
+                  titleTv.text = if (active) "${selected.size} مورد انتخاب‌شده" else "سطل زباله"
+                  emptyBtn.visibility = if (active || items.isEmpty()) View.GONE else View.VISIBLE
+                  bottomBar.visibility = if (active) View.VISIBLE else View.GONE
+                  adapter.notifyDataSetChanged()
+              }
+
+              private fun load() {
+                  Thread {
+                      val res: List<TrashItem> = try {
+                          Trash.list(this)
+                      } catch (e: Exception) {
+                          emptyList()
+                      }
+                      runOnUiThread {
+                          items.clear()
+                          items.addAll(res)
+                          selected.retainAll(items.map { it.rowId }.toSet())
+                          updateUi()
+                      }
+                  }.start()
+              }
+
+              private fun restoreSelected() {
+                  if (selected.isEmpty()) return
+                  if (!Utils.isDefault(this)) {
+                      Toast.makeText(this, "برای بازیابی پیام، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val ids = selected.toList()
+                  Thread {
+                      val n = try {
+                          Trash.restore(this, ids)
+                      } catch (e: Exception) {
+                          0
+                      }
+                      runOnUiThread {
+                          Toast.makeText(this, "$n پیام بازیابی شد", Toast.LENGTH_LONG).show()
+                          selected.clear()
+                          load()
+                      }
+                  }.start()
+              }
+
+              private fun confirmDeleteForever() {
+                  if (selected.isEmpty()) return
+                  val ids = selected.toList()
+                  AlertDialog.Builder(this)
+                      .setTitle("حذف دائمی")
+                      .setMessage("${ids.size} پیام برای همیشه پاک شوند؟ این کار قابل بازگشت نیست.")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("حذف") { _, _ ->
+                          Thread {
+                              try {
+                                  Trash.deleteForever(this, ids)
+                              } catch (e: Exception) {
+                              }
+                              runOnUiThread {
+                                  selected.clear()
+                                  load()
+                              }
+                          }.start()
+                      }
+                      .show()
+              }
+
+              private fun confirmEmpty() {
+                  if (items.isEmpty()) return
+                  AlertDialog.Builder(this)
+                      .setTitle("خالی کردن سطل زباله")
+                      .setMessage("همه پیام‌های سطل برای همیشه پاک شوند؟ این کار قابل بازگشت نیست.")
+                      .setNegativeButton("انصراف", null)
+                      .setPositiveButton("خالی کن") { _, _ ->
+                          Thread {
+                              try {
+                                  Trash.empty(this)
+                              } catch (e: Exception) {
+                              }
+                              runOnUiThread {
+                                  selected.clear()
+                                  load()
+                              }
+                          }.start()
+                      }
+                      .show()
+              }
+
+              private inner class TAdapter : BaseAdapter() {
+                  override fun getCount(): Int = items.size
+                  override fun getItem(position: Int): Any = items[position]
+                  override fun getItemId(position: Int): Long = items[position].rowId
+
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val t = items[position]
+                      val isSel = selected.contains(t.rowId)
+
+                      val row = LinearLayout(this@TrashActivity)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = Gravity.CENTER_VERTICAL
+                      row.setPadding(dp(16), dp(12), dp(16), dp(12))
+                      row.setBackgroundColor(if (isSel) 0xFFE8F1FF.toInt() else Color.WHITE)
+
+                      val mark = TextView(this@TrashActivity)
+                      mark.text = if (isSel) "✓" else "●"
+                      mark.textSize = if (isSel) 18f else 20f
+                      mark.gravity = Gravity.CENTER
+                      mark.setTextColor(if (isSel) Color.WHITE else 0xFFAAAAAA.toInt())
+                      val bg = GradientDrawable()
+                      bg.shape = GradientDrawable.OVAL
+                      bg.setColor(if (isSel) 0xFF2878D0.toInt() else 0xFFF0F0F0.toInt())
+                      mark.background = bg
+                      row.addView(mark, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+                      val content = LinearLayout(this@TrashActivity)
+                      content.orientation = LinearLayout.VERTICAL
+                      content.setPadding(dp(14), 0, dp(4), 0)
+                      val name = TextView(this@TrashActivity)
+                      name.text = Utils.contactName(this@TrashActivity, t.address)
+                      name.textSize = 16f
+                      name.setTextColor(Color.BLACK)
+                      name.setTypeface(null, Typeface.BOLD)
+                      val body = TextView(this@TrashActivity)
+                      body.text = t.body
+                      body.textSize = 14f
+                      body.setTextColor(0xFF666666.toInt())
+                      body.maxLines = 2
+                      body.ellipsize = TextUtils.TruncateAt.END
+                      val info = TextView(this@TrashActivity)
+                      info.text = Utils.fmtDate(t.date) + " · " + Trash.daysLeft(t) + " روز تا حذف دائمی"
+                      info.textSize = 12f
+                      info.setTextColor(0xFF999999.toInt())
+                      content.addView(name)
+                      content.addView(body)
+                      content.addView(info)
+                      row.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      return row
+                  }
+              }
+          }
+          EOF
+
           cat > $J/App.kt <<'EOF'
           package com.mohsenm.smsapp
 
@@ -725,6 +1240,7 @@ jobs:
               private var showingSearch = false
               private val selectedThreads = LinkedHashSet<Long>()
               private lateinit var selectionBar: LinearLayout
+              private lateinit var muteItem: LinearLayout
               private lateinit var selectionCancelBtn: TextView
               private val reload = Runnable { load() }
               private val observer = object : ContentObserver(handler) {
@@ -829,7 +1345,17 @@ jobs:
                       textSize = 22f
                       setTextColor(Color.BLACK)
                       setPadding(dp(8), dp(4), dp(4), dp(4))
-                      setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+                      setOnClickListener { v ->
+                          val menu = PopupMenu(this@MainActivity, v)
+                          menu.menu.add(0, 1, 0, "سطل زباله")
+                          menu.menu.add(0, 2, 1, "تنظیمات")
+                          menu.setOnMenuItemClickListener { item ->
+                              if (item.itemId == 1) startActivity(Intent(this@MainActivity, TrashActivity::class.java))
+                              else startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+                              true
+                          }
+                          menu.show()
+                      }
                   }
                   bar.addView(settingsBtn)
                   selectionCancelBtn = TextView(this).apply {
@@ -915,7 +1441,7 @@ jobs:
                       visibility = View.GONE
                       elevation = dp(8).toFloat()
                   }
-                  val muteItem = barItem(R.drawable.ic_bell_off, "بی‌صدا") { toggleSelected("muted") }
+                  muteItem = barItem(R.drawable.ic_bell_off, "بی‌صدا") { toggleSelected("muted") }
                   val deleteItem = barItem(R.drawable.ic_trash, "حذف") { confirmDeleteSelected() }
                   val moreItem = barItem(R.drawable.ic_more, "بیشتر") { anchor ->
                       val addrs = selectedAddresses()
@@ -992,6 +1518,12 @@ jobs:
                       contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
                   } catch (e: Exception) {
                   }
+                  Thread {
+                      try {
+                          Trash.purge(this)
+                      } catch (e: Exception) {
+                      }
+                  }.start()
                   val missing = missingPerms()
                   if (missing.isNotEmpty() && !askedPerms) {
                       askedPerms = true
@@ -1083,6 +1615,14 @@ jobs:
                   newBtn.visibility = if (active || searching) View.GONE else View.VISIBLE
                   selectionCancelBtn.visibility = if (active) View.VISIBLE else View.GONE
                   selectionBar.visibility = if (active) View.VISIBLE else View.GONE
+                  if (active) {
+                      val addrs = selectedAddresses()
+                      val allMuted = addrs.isNotEmpty() && addrs.all { Utils.inSet(this, "muted", it) }
+                      val muteIcon = muteItem.getChildAt(0) as ImageView
+                      val muteLabel = muteItem.getChildAt(1) as TextView
+                      muteIcon.setImageResource(if (allMuted) R.drawable.ic_bell else R.drawable.ic_bell_off)
+                      muteLabel.text = if (allMuted) "فعال‌سازی صدا" else "بی‌صدا"
+                  }
                   adapter.notifyDataSetChanged()
               }
 
@@ -1112,7 +1652,7 @@ jobs:
                   val ids = selectedThreads.toList()
                   AlertDialog.Builder(this)
                       .setTitle("حذف مکالمه‌ها")
-                      .setMessage("${ids.size} مکالمه و تمام پیام‌های داخل آن‌ها حذف شوند؟ این کار قابل بازگشت نیست.")
+                      .setMessage("${ids.size} مکالمه به سطل زباله منتقل شود؟ تا ۱۰ روز می‌توانید بازیابی کنید.")
                       .setNegativeButton("انصراف", null)
                       .setPositiveButton("حذف") { _, _ -> deleteThreads(ids) }
                       .show()
@@ -1124,8 +1664,7 @@ jobs:
                       var failed = 0
                       ids.forEach { id ->
                           try {
-                              val uri = Uri.parse("content://mms-sms/conversations/$id")
-                              if (contentResolver.delete(uri, null, null) > 0) deleted++ else failed++
+                              if (Trash.moveThread(this, id) > 0) deleted++ else failed++
                           } catch (e: Exception) { failed++ }
                       }
                       runOnUiThread {
@@ -1251,6 +1790,11 @@ jobs:
                       gravity = Gravity.END
                   }
                   top.addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val flags = TextView(this).apply {
+                      textSize = 12f
+                      setPadding(0, 0, dp(6), 0)
+                  }
+                  top.addView(flags)
                   top.addView(date)
                   val snip = TextView(this).apply {
                       textSize = 14f
@@ -1285,11 +1829,13 @@ jobs:
                       val content = row.getChildAt(1) as LinearLayout
                       val top = content.getChildAt(0) as LinearLayout
                       val name = top.getChildAt(0) as TextView
-                      val date = top.getChildAt(1) as TextView
+                      val flags = top.getChildAt(1) as TextView
+                      val date = top.getChildAt(2) as TextView
                       val snip = content.getChildAt(1) as TextView
                       val unread = row.getChildAt(2) as TextView
-                      name.text = (if (Utils.inSet(this@MainActivity, "pinned", c.address)) "📌 " else "") +
-                              (if (Utils.inSet(this@MainActivity, "muted", c.address)) "🔕 " else "") + c.name
+                      name.text = c.name
+                      flags.text = (if (Utils.inSet(this@MainActivity, "pinned", c.address)) "📌" else "") +
+                              (if (Utils.inSet(this@MainActivity, "muted", c.address)) "🔕" else "")
                       name.setTypeface(null, if (c.unread > 0) Typeface.BOLD else Typeface.NORMAL)
                       snip.maxLines = if (showingSearch) 3 else 2
                       snip.text = c.snippet
@@ -1370,6 +1916,15 @@ jobs:
               private lateinit var counter: TextView
               private lateinit var send: View
               private var loading = false
+              private var selectMode = false
+              private val selectedMsgs = LinkedHashSet<Long>()
+              private var contactTitle = ""
+              private lateinit var titleTv: TextView
+              private lateinit var bottomInput: LinearLayout
+              private lateinit var selectBar: LinearLayout
+              private lateinit var deleteSelBtn: TextView
+              private var cachedBgUri: String? = null
+              private var cachedBg: android.graphics.drawable.Drawable? = null
               private var backSwipeTracking = false
               private var backSwipeStartX = 0f
               private var backSwipeStartY = 0f
@@ -1446,13 +2001,15 @@ jobs:
                       setBackgroundColor(Color.WHITE)
                       setPadding(dp(16), dp(6), dp(12), dp(6))
                   }
+                  contactTitle = Utils.contactName(this@ChatActivity, address)
                   val title = TextView(this).apply {
-                      text = Utils.contactName(this@ChatActivity, address)
+                      text = contactTitle
                       textSize = 18f
                       setTextColor(Color.BLACK)
                       setTypeface(null, Typeface.BOLD)
                   }
                   toolbar.addView(title, LinearLayout.LayoutParams(0, dp(48), 1f))
+                  titleTv = title
                   val callContact = ImageView(this).apply {
                       setImageResource(R.drawable.ic_call)
                       setColorFilter(Color.BLACK)
@@ -1463,6 +2020,16 @@ jobs:
                       setOnClickListener { callContactNumber() }
                   }
                   toolbar.addView(callContact, LinearLayout.LayoutParams(dp(48), dp(48)))
+                  val trashBtn = ImageView(this).apply {
+                      setImageResource(R.drawable.ic_trash)
+                      setColorFilter(Color.BLACK)
+                      contentDescription = "انتخاب پیام‌ها برای حذف"
+                      isClickable = true
+                      isFocusable = true
+                      setPadding(dp(12), dp(12), dp(12), dp(12))
+                      setOnClickListener { if (selectMode) exitSelect() else enterSelect() }
+                  }
+                  toolbar.addView(trashBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
                   val addContact = TextView(this).apply {
                       text = "＋"
                       textSize = 25f
@@ -1514,6 +2081,8 @@ jobs:
                       dividerHeight = 0
                       adapter = this@ChatActivity.adapter
                       isStackFromBottom = true
+                      cacheColorHint = Color.TRANSPARENT
+                      setOnItemClickListener { _, _, pos, _ -> if (selectMode && pos in msgs.indices) toggleMsg(msgs[pos].id) }
                       setBackgroundColor(0xFFFFFFFF.toInt())
                   }
                   root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -1564,7 +2133,42 @@ jobs:
                   val sp = LinearLayout.LayoutParams(dp(44), dp(44))
                   sp.marginStart = dp(8)
                   bottom.addView(send, sp)
+                  bottomInput = bottom
+                  deleteSelBtn = TextView(this).apply {
+                      text = "حذف"
+                      textSize = 15f
+                      setTextColor(0xFFC62828.toInt())
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      setOnClickListener { deleteSelected() }
+                  }
+                  selectBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(0xFFF0F0F0.toInt())
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                      visibility = View.GONE
+                  }
+                  val selectAllBtn = TextView(this).apply {
+                      text = "انتخاب همه"
+                      textSize = 15f
+                      setTextColor(0xFF1565C0.toInt())
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      setOnClickListener { selectAllMsgs() }
+                  }
+                  val cancelSelBtn = TextView(this).apply {
+                      text = "لغو"
+                      textSize = 15f
+                      setTextColor(0xFF444444.toInt())
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      setOnClickListener { exitSelect() }
+                  }
+                  selectBar.addView(selectAllBtn)
+                  selectBar.addView(cancelSelBtn)
+                  selectBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                  selectBar.addView(deleteSelBtn)
                   root.addView(bottom)
+                  root.addView(selectBar)
 
                   setContentView(root)
 
@@ -1592,17 +2196,142 @@ jobs:
                   handler.removeCallbacks(reload)
               }
 
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (selectMode) exitSelect() else super.onBackPressed()
+              }
+
+              // ---- حالت انتخاب چند پیام برای حذف (آیکون سطل بالای صفحه) ----
+              private fun enterSelect() {
+                  selectMode = true
+                  selectedMsgs.clear()
+                  try {
+                      getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                          .hideSoftInputFromWindow(input.windowToken, 0)
+                  } catch (e: Exception) {
+                  }
+                  updateSelectUi()
+              }
+
+              private fun exitSelect() {
+                  selectMode = false
+                  selectedMsgs.clear()
+                  updateSelectUi()
+              }
+
+              private fun toggleMsg(id: Long) {
+                  if (!selectedMsgs.add(id)) selectedMsgs.remove(id)
+                  updateSelectUi()
+              }
+
+              private fun selectAllMsgs() {
+                  if (selectedMsgs.size == msgs.size) selectedMsgs.clear() else msgs.forEach { selectedMsgs.add(it.id) }
+                  updateSelectUi()
+              }
+
+              private fun updateSelectUi() {
+                  titleTv.text = if (selectMode) "${selectedMsgs.size} پیام انتخاب‌شده" else contactTitle
+                  bottomInput.visibility = if (selectMode) View.GONE else View.VISIBLE
+                  selectBar.visibility = if (selectMode) View.VISIBLE else View.GONE
+                  counter.visibility = if (selectMode || input.text.isNullOrEmpty()) View.GONE else View.VISIBLE
+                  deleteSelBtn.text = if (selectedMsgs.isEmpty()) "حذف" else "حذف (${selectedMsgs.size})"
+                  deleteSelBtn.alpha = if (selectedMsgs.isEmpty()) 0.4f else 1f
+                  adapter.notifyDataSetChanged()
+              }
+
+              private fun deleteSelected() {
+                  if (selectedMsgs.isEmpty()) return
+                  if (!Utils.isDefault(this)) {
+                      Toast.makeText(this, "برای حذف پیام، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val ids = selectedMsgs.toList()
+                  val doDelete = {
+                      Thread {
+                          val n = try {
+                              Trash.moveMessages(this, ids)
+                          } catch (e: Exception) {
+                              0
+                          }
+                          runOnUiThread {
+                              Toast.makeText(this, if (n > 0) "$n پیام به سطل زباله منتقل شد" else "حذف پیام انجام نشد", Toast.LENGTH_LONG).show()
+                              exitSelect()
+                              load()
+                          }
+                      }.start()
+                  }
+                  if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("confirm_delete", true)) {
+                      android.app.AlertDialog.Builder(this)
+                          .setTitle("حذف پیام‌ها")
+                          .setMessage("${ids.size} پیام به سطل زباله منتقل شود؟ تا ۱۰ روز می‌توانید آن‌ها را بازیابی کنید.")
+                          .setNegativeButton("انصراف", null)
+                          .setPositiveButton("انتقال به سطل") { _, _ -> doDelete() }
+                          .show()
+                  } else doDelete()
+              }
+
+              // ---- پس‌زمینه اختصاصی هر مخاطب: رنگ یا عکس از گالری ----
               private fun applyBackground() {
-                  list.setBackgroundColor(Utils.getBg(this, address) ?: 0xFFFFFFFF.toInt())
+                  val img = Utils.getBgImage(this, address)
+                  if (img == null) {
+                      cachedBgUri = null
+                      cachedBg = null
+                      list.setBackgroundColor(Utils.getBg(this, address) ?: 0xFFFFFFFF.toInt())
+                      return
+                  }
+                  val cached = cachedBg
+                  if (cachedBgUri == img && cached != null) {
+                      list.background = cached
+                      return
+                  }
+                  val dm = resources.displayMetrics
+                  Thread {
+                      val bmp = Utils.loadBitmap(this, Uri.parse(img), dm.widthPixels, dm.heightPixels)
+                      runOnUiThread {
+                          if (bmp != null) {
+                              val d = android.graphics.drawable.BitmapDrawable(resources, bmp)
+                              d.gravity = Gravity.TOP or Gravity.FILL_HORIZONTAL
+                              cachedBgUri = img
+                              cachedBg = d
+                              list.background = d
+                          } else {
+                              list.setBackgroundColor(Utils.getBg(this, address) ?: 0xFFFFFFFF.toInt())
+                          }
+                      }
+                  }.start()
               }
 
               private fun pickBackground() {
+                  val names = ArrayList<String>(Utils.bgNames)
+                  names.add("عکس از گالری…")
                   android.app.AlertDialog.Builder(this)
                       .setTitle("پس‌زمینه این گفتگو")
-                      .setItems(Utils.bgNames.toTypedArray()) { _, which ->
-                          Utils.setBg(this, address, Utils.bgColors[which])
-                          applyBackground()
+                      .setItems(names.toTypedArray()) { _, which ->
+                          if (which == Utils.bgNames.size) {
+                              val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                              i.addCategory(Intent.CATEGORY_OPENABLE)
+                              i.type = "image/*"
+                              startActivityForResult(i, 77)
+                          } else {
+                              Utils.setBg(this, address, Utils.bgColors[which])
+                              Utils.setBgImage(this, address, null)
+                              applyBackground()
+                          }
                       }.show()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 77 && resultCode == RESULT_OK) {
+                      val uri = data?.data ?: return
+                      try {
+                          contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      } catch (e: Exception) {
+                      }
+                      Utils.setBgImage(this, address, uri.toString())
+                      applyBackground()
+                  }
               }
 
               private fun markRead() {
@@ -1681,9 +2410,8 @@ jobs:
                   }
                   val performDelete = {
                       try {
-                          val uri = Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, message.id.toString())
-                          val count = contentResolver.delete(uri, null, null)
-                          if (count > 0) Toast.makeText(this, "پیام حذف شد", Toast.LENGTH_SHORT).show()
+                          val count = Trash.moveMessages(this, listOf(message.id))
+                          if (count > 0) Toast.makeText(this, "پیام به سطل زباله منتقل شد", Toast.LENGTH_SHORT).show()
                           else Toast.makeText(this, "حذف پیام انجام نشد", Toast.LENGTH_SHORT).show()
                           load()
                       } catch (e: Exception) {
@@ -1693,7 +2421,7 @@ jobs:
                   if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("confirm_delete", true)) {
                       android.app.AlertDialog.Builder(this)
                           .setTitle("حذف پیام")
-                          .setMessage("این پیام از پیامک‌های ذخیره‌شده گوشی حذف شود؟")
+                          .setMessage("این پیام به سطل زباله منتقل شود؟ تا ۱۰ روز قابل بازیابی است.")
                           .setNegativeButton("انصراف", null)
                           .setPositiveButton("حذف") { _, _ -> performDelete() }
                           .show()
@@ -1707,12 +2435,12 @@ jobs:
                   }
                   android.app.AlertDialog.Builder(this)
                       .setTitle("حذف کل مکالمه")
-                      .setMessage("تمام پیام‌های این گفتگو با ${Utils.contactName(this, address)} حذف شوند؟ این کار قابل بازگشت نیست.")
+                      .setMessage("تمام پیام‌های این گفتگو با ${Utils.contactName(this, address)} به سطل زباله منتقل شوند؟ تا ۱۰ روز قابل بازیابی است.")
                       .setNegativeButton("انصراف", null)
                       .setPositiveButton("حذف") { _, _ ->
                           Thread {
                               val count = try {
-                                  contentResolver.delete(Uri.parse("content://mms-sms/conversations/$threadId"), null, null)
+                                  Trash.moveThread(this, threadId)
                               } catch (e: Exception) { 0 }
                               runOnUiThread {
                                   Toast.makeText(this, if (count > 0) "مکالمه حذف شد" else "حذف مکالمه انجام نشد", Toast.LENGTH_LONG).show()
@@ -1831,6 +2559,7 @@ jobs:
                       val incomingAccent = prefs.getInt("incoming_accent", 0xFFE6E6E6.toInt())
                       bg.setColor(if (outgoing) accent else if (dark) 0xFF343434.toInt() else incomingAccent)
                       bubble.background = bg
+                      if (selectMode && selectedMsgs.contains(m.id)) wrap.setBackgroundColor(0x442878D0)
                       bubble.setPadding(dp(12), dp(8), dp(12), dp(8))
                       bubble.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
                       bubble.maxWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
@@ -1864,7 +2593,10 @@ jobs:
                       }
                       // لمس کد فقط همان کد را کپی می‌کند؛ لمس سایر بخش‌های پیام منو را باز می‌کند.
                       bubble.setOnTouchListener { _, event ->
-                          if (event.actionMasked == MotionEvent.ACTION_UP) {
+                          if (selectMode) {
+                              if (event.actionMasked == MotionEvent.ACTION_UP) toggleMsg(m.id)
+                              true
+                          } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                               val textLayout = bubble.layout
                               var tappedCode = false
                               if (textLayout != null && styled.isNotEmpty()) {
@@ -1905,6 +2637,7 @@ jobs:
                           color = Color.RED
                       }
                       if (code != null) status = "کد آبی‌رنگ را لمس کنید تا کپی شود · " + status
+                      if (selectMode) status = (if (selectedMsgs.contains(m.id)) "☑ " else "☐ ") + status
                       meta.text = status
                       meta.setTextColor(color)
                       val mp = LinearLayout.LayoutParams(
