@@ -210,6 +210,17 @@ jobs:
                       android:exported="false" />
 
                   <activity
+                      android:name=".BackupActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="false" />
+
+                  <activity
+                      android:name=".LockActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:windowSoftInputMode="stateAlwaysVisible|adjustResize"
+                      android:exported="false" />
+
+                  <activity
                       android:name=".MessageListActivity"
                       android:exported="false" />
 
@@ -1252,7 +1263,7 @@ jobs:
                       name.setTypeface(null, Typeface.BOLD)
                       val last = g.items.last()
                       val body = TextView(this@TrashActivity)
-                      body.text = last.body
+                      body.text = if (AppLock.chatLocked(this@TrashActivity, last.address)) "🔒 گفتگوی قفل‌شده" else last.body
                       body.textSize = 14f
                       body.setTextColor(0xFF666666.toInt())
                       body.maxLines = 2
@@ -1285,7 +1296,7 @@ jobs:
                       content.orientation = LinearLayout.VERTICAL
                       content.setPadding(dp(14), 0, dp(4), 0)
                       val body = TextView(this@TrashActivity)
-                      body.text = t.body
+                      body.text = if (AppLock.chatLocked(this@TrashActivity, t.address)) "🔒 گفتگوی قفل‌شده" else t.body
                       body.textSize = 15f
                       body.setTextColor(0xFF222222.toInt())
                       body.maxLines = 6
@@ -1689,6 +1700,850 @@ jobs:
                   ev.pointerCount > 1 || detector.isInProgress
 
               override fun onTouchEvent(ev: MotionEvent): Boolean = true
+          }
+          EOF
+
+          cat > $J/BackupActivity.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Telephony
+          import android.util.JsonReader
+          import android.util.JsonWriter
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.BufferedWriter
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          // ساخت و بازیابی فایل پشتیبان (JSON): پیام‌های دریافتی/ارسالی + تنظیمات برنامه
+          object Backup {
+              private val PREF_FILES = listOf("appearance", "notifications", "contact_prefs", "blocked_numbers")
+              private const val FORMAT = 1
+
+              class Result {
+                  var added = 0
+                  var skipped = 0
+                  var failed = 0
+                  var settings = 0
+              }
+
+              fun write(ctx: Context, uri: Uri, withSettings: Boolean, progress: (Int) -> Unit): Int {
+                  var count = 0
+                  val out = ctx.contentResolver.openOutputStream(uri, "wt")
+                      ?: throw IllegalStateException("فایل مقصد باز نشد")
+                  JsonWriter(BufferedWriter(OutputStreamWriter(out, Charsets.UTF_8))).use { w ->
+                      w.beginObject()
+                      w.name("app").value("sms")
+                      w.name("version").value(FORMAT.toLong())
+                      w.name("created").value(System.currentTimeMillis())
+                      w.name("messages").beginArray()
+                      val c = ctx.contentResolver.query(
+                          Telephony.Sms.CONTENT_URI,
+                          arrayOf(
+                              Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE,
+                              Telephony.Sms.TYPE, Telephony.Sms.READ
+                          ),
+                          Telephony.Sms.TYPE + " IN (1,2)", null, "date ASC"
+                      )
+                      c?.use {
+                          while (it.moveToNext()) {
+                              w.beginObject()
+                              w.name("a").value(it.getString(0) ?: "")
+                              w.name("b").value(it.getString(1) ?: "")
+                              w.name("d").value(it.getLong(2))
+                              w.name("t").value(it.getInt(3).toLong())
+                              w.name("r").value(it.getInt(4).toLong())
+                              w.endObject()
+                              count++
+                              if (count % 200 == 0) progress(count)
+                          }
+                      }
+                      w.endArray()
+                      if (withSettings) {
+                          w.name("prefs").beginObject()
+                          for (name in PREF_FILES) writePrefs(ctx, w, name)
+                          w.endObject()
+                      }
+                      w.endObject()
+                  }
+                  return count
+              }
+
+              private fun writePrefs(ctx: Context, w: JsonWriter, name: String) {
+                  val p = ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
+                  w.name(name).beginObject()
+                  for ((k, v) in p.all) {
+                      // شناسه ستاره‌ها به شناسه داخلی پیام وابسته است و بین گوشی‌ها قابل انتقال نیست
+                      if (name == "contact_prefs" && k == "starred") continue
+                      when (v) {
+                          is Boolean -> {
+                              w.name(k).beginObject()
+                              w.name("t").value("b")
+                              w.name("v").value(v)
+                              w.endObject()
+                          }
+                          is Int -> {
+                              w.name(k).beginObject()
+                              w.name("t").value("i")
+                              w.name("v").value(v.toLong())
+                              w.endObject()
+                          }
+                          is Long -> {
+                              w.name(k).beginObject()
+                              w.name("t").value("l")
+                              w.name("v").value(v)
+                              w.endObject()
+                          }
+                          is Float -> {
+                              w.name(k).beginObject()
+                              w.name("t").value("f")
+                              w.name("v").value(v.toDouble())
+                              w.endObject()
+                          }
+                          is String -> {
+                              w.name(k).beginObject()
+                              w.name("t").value("s")
+                              w.name("v").value(v)
+                              w.endObject()
+                          }
+                          is Set<*> -> {
+                              w.name(k).beginObject()
+                              w.name("t").value("ss")
+                              w.name("v").beginArray()
+                              for (x in v) w.value(x.toString())
+                              w.endArray()
+                              w.endObject()
+                          }
+                          else -> {}
+                      }
+                  }
+                  w.endObject()
+              }
+
+              fun read(ctx: Context, uri: Uri, progress: (Int) -> Unit): Result {
+                  val res = Result()
+                  val existing = HashSet<String>()
+                  ctx.contentResolver.query(
+                      Telephony.Sms.CONTENT_URI,
+                      arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE, Telephony.Sms.TYPE),
+                      null, null, null
+                  )?.use {
+                      while (it.moveToNext()) {
+                          existing.add((it.getString(0) ?: "") + "|" + it.getLong(1) + "|" + it.getInt(2))
+                      }
+                  }
+                  val threads = HashMap<String, Long>()
+
+                  fun insertOne(a: String, b: String, d: Long, t: Int, rd: Int) {
+                      if (a.isEmpty() || (t != 1 && t != 2)) {
+                          res.skipped++
+                          return
+                      }
+                      if (!existing.add(a + "|" + d + "|" + t)) {
+                          res.skipped++
+                          return
+                      }
+                      val v = ContentValues()
+                      v.put(Telephony.Sms.ADDRESS, a)
+                      v.put(Telephony.Sms.BODY, b)
+                      v.put(Telephony.Sms.DATE, d)
+                      v.put(Telephony.Sms.DATE_SENT, d)
+                      v.put(Telephony.Sms.TYPE, t)
+                      v.put(Telephony.Sms.READ, rd)
+                      v.put(Telephony.Sms.SEEN, 1)
+                      val tid = threads.getOrPut(a) {
+                          try {
+                              Telephony.Threads.getOrCreateThreadId(ctx, a)
+                          } catch (e: Exception) {
+                              -1L
+                          }
+                      }
+                      if (tid > 0) v.put(Telephony.Sms.THREAD_ID, tid)
+                      val ok = try {
+                          ctx.contentResolver.insert(Telephony.Sms.CONTENT_URI, v) != null
+                      } catch (e: Exception) {
+                          false
+                      }
+                      if (ok) res.added++ else res.failed++
+                      val done = res.added + res.skipped + res.failed
+                      if (done % 100 == 0) progress(done)
+                  }
+
+                  val input = ctx.contentResolver.openInputStream(uri)
+                      ?: throw IllegalStateException("فایل پشتیبان باز نشد")
+                  JsonReader(InputStreamReader(input, Charsets.UTF_8).buffered()).use { r ->
+                      var valid = false
+                      r.beginObject()
+                      while (r.hasNext()) {
+                          when (r.nextName()) {
+                              "app" -> valid = r.nextString() == "sms"
+                              "messages" -> {
+                                  if (!valid) throw IllegalStateException("این فایل پشتیبان این برنامه نیست")
+                                  r.beginArray()
+                                  while (r.hasNext()) {
+                                      var a = ""
+                                      var b = ""
+                                      var d = 0L
+                                      var t = 1
+                                      var rd = 1
+                                      r.beginObject()
+                                      while (r.hasNext()) {
+                                          when (r.nextName()) {
+                                              "a" -> a = r.nextString()
+                                              "b" -> b = r.nextString()
+                                              "d" -> d = r.nextLong()
+                                              "t" -> t = r.nextInt()
+                                              "r" -> rd = r.nextInt()
+                                              else -> r.skipValue()
+                                          }
+                                      }
+                                      r.endObject()
+                                      insertOne(a, b, d, t, rd)
+                                  }
+                                  r.endArray()
+                              }
+                              "prefs" -> {
+                                  if (!valid) throw IllegalStateException("این فایل پشتیبان این برنامه نیست")
+                                  readPrefs(ctx, r, res)
+                              }
+                              else -> r.skipValue()
+                          }
+                      }
+                      r.endObject()
+                      if (!valid) throw IllegalStateException("این فایل پشتیبان این برنامه نیست")
+                  }
+                  return res
+              }
+
+              private fun readPrefs(ctx: Context, r: JsonReader, res: Result) {
+                  r.beginObject()
+                  while (r.hasNext()) {
+                      val file = r.nextName()
+                      if (file !in PREF_FILES) {
+                          r.skipValue()
+                          continue
+                      }
+                      val ed = ctx.getSharedPreferences(file, Context.MODE_PRIVATE).edit()
+                      r.beginObject()
+                      while (r.hasNext()) {
+                          val key = r.nextName()
+                          var type = ""
+                          r.beginObject()
+                          while (r.hasNext()) {
+                              when (r.nextName()) {
+                                  "t" -> type = r.nextString()
+                                  "v" -> when (type) {
+                                      "b" -> ed.putBoolean(key, r.nextBoolean())
+                                      "i" -> ed.putInt(key, r.nextInt())
+                                      "l" -> ed.putLong(key, r.nextLong())
+                                      "f" -> ed.putFloat(key, r.nextDouble().toFloat())
+                                      "s" -> ed.putString(key, r.nextString())
+                                      "ss" -> {
+                                          val set = HashSet<String>()
+                                          r.beginArray()
+                                          while (r.hasNext()) set.add(r.nextString())
+                                          r.endArray()
+                                          ed.putStringSet(key, set)
+                                      }
+                                      else -> r.skipValue()
+                                  }
+                                  else -> r.skipValue()
+                              }
+                          }
+                          r.endObject()
+                          res.settings++
+                      }
+                      r.endObject()
+                      ed.apply()
+                  }
+                  r.endObject()
+              }
+          }
+
+          class BackupActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var includeSettings: Switch
+              private lateinit var backupBtn: Button
+              private lateinit var restoreBtn: Button
+              private var busy = false
+
+              private fun dp(v: Int) = Utils.dp(this, v)
+
+              private fun pill(label: String, color: Int, onClick: () -> Unit): Button {
+                  return Button(this).apply {
+                      text = label
+                      isAllCaps = false
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(26).toFloat()
+                          setColor(color)
+                      }
+                      setOnClickListener { onClick() }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(20), dp(18), dp(20), dp(28))
+                      setBackgroundColor(0xFFF7F8FA.toInt())
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "پشتیبان‌گیری و بازیابی"
+                      textSize = 24f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.BLACK)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "پیام‌های دریافتی و ارسالی را در یک فایل ذخیره کنید یا از فایل پشتیبان برگردانید. " +
+                              "بازیابی فقط پیام‌هایی را اضافه می‌کند که از قبل در گوشی نیستند."
+                      textSize = 14f
+                      setTextColor(0xFF666666.toInt())
+                      setPadding(0, dp(10), 0, dp(14))
+                  })
+                  includeSettings = Switch(this).apply {
+                      text = "شامل تنظیمات ظاهر، اعلان‌ها و شماره‌های مسدود"
+                      textSize = 15f
+                      setTextColor(Color.BLACK)
+                      isChecked = true
+                      setPadding(0, dp(8), 0, dp(8))
+                  }
+                  root.addView(includeSettings)
+
+                  val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+                  lp.topMargin = dp(14)
+                  backupBtn = pill("ساخت فایل پشتیبان", 0xFF1565C0.toInt()) { startBackup() }
+                  restoreBtn = pill("بازیابی از فایل پشتیبان", 0xFF2E7D32.toInt()) { startRestore() }
+                  root.addView(backupBtn, lp)
+                  root.addView(restoreBtn, LinearLayout.LayoutParams(lp))
+
+                  status = TextView(this).apply {
+                      textSize = 14f
+                      setTextColor(0xFF333333.toInt())
+                      setPadding(0, dp(18), 0, dp(10))
+                  }
+                  root.addView(status)
+
+                  root.addView(Button(this).apply {
+                      text = "بازگشت"
+                      setOnClickListener { finish() }
+                  })
+                  setContentView(ScrollView(this).apply {
+                      isFillViewport = true
+                      addView(root)
+                  })
+              }
+
+              private fun setBusy(on: Boolean, text: String) {
+                  busy = on
+                  backupBtn.isEnabled = !on
+                  restoreBtn.isEnabled = !on
+                  status.text = text
+                  if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+              }
+
+              private fun startBackup() {
+                  if (busy) return
+                  if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.READ_SMS), 41)
+                      Toast.makeText(this, "مجوز خواندن پیامک را بدهید و دوباره بزنید", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                  val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "application/json"
+                  i.putExtra(Intent.EXTRA_TITLE, "sms-backup-$stamp.json")
+                  startActivityForResult(i, 51)
+              }
+
+              private fun startRestore() {
+                  if (busy) return
+                  if (!Utils.isDefault(this)) {
+                      Toast.makeText(this, "برای بازیابی پیام‌ها، برنامه باید پیامک پیش‌فرض باشد", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "*/*"
+                  startActivityForResult(i, 52)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data
+                  if (resultCode != RESULT_OK || uri == null) return
+                  if (requestCode == 51) runBackup(uri)
+                  if (requestCode == 52) runRestore(uri)
+              }
+
+              private fun runBackup(uri: Uri) {
+                  setBusy(true, "در حال ساخت پشتیبان…")
+                  val withSettings = includeSettings.isChecked
+                  Thread {
+                      val msg = try {
+                          val n = Backup.write(this, uri, withSettings) { c ->
+                              runOnUiThread { status.text = "در حال ساخت پشتیبان… $c پیام" }
+                          }
+                          "پشتیبان ساخته شد: $n پیام" + if (withSettings) " به‌همراه تنظیمات" else ""
+                      } catch (e: Exception) {
+                          "ساخت پشتیبان ناموفق بود: ${e.message}"
+                      }
+                      runOnUiThread { setBusy(false, msg) }
+                  }.start()
+              }
+
+              private fun runRestore(uri: Uri) {
+                  setBusy(true, "در حال بازیابی…")
+                  Thread {
+                      val msg = try {
+                          val r = Backup.read(this, uri) { c ->
+                              runOnUiThread { status.text = "در حال بازیابی… $c پیام بررسی شد" }
+                          }
+                          "بازیابی انجام شد: ${r.added} پیام اضافه شد، ${r.skipped} پیام تکراری یا نامعتبر رد شد" +
+                                  (if (r.failed > 0) "، ${r.failed} پیام ناموفق بود" else "") +
+                                  (if (r.settings > 0) "؛ تنظیمات هم بازیابی شد (برای اعمال کامل، برنامه را یک‌بار ببندید و باز کنید)" else "")
+                      } catch (e: Exception) {
+                          "بازیابی ناموفق بود: ${e.message}"
+                      }
+                      runOnUiThread { setBusy(false, msg) }
+                  }.start()
+              }
+          }
+          EOF
+
+          cat > $J/Lock.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.app.Activity
+          import android.app.Application
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.util.Base64
+          import android.view.View
+          import android.view.WindowManager
+          import java.security.MessageDigest
+          import java.security.SecureRandom
+          import javax.crypto.SecretKeyFactory
+          import javax.crypto.spec.PBEKeySpec
+
+          // قفل برنامه و قفل گفتگوهای خاص با یک رمز مشترک.
+          // رمز ذخیره نمی‌شود؛ فقط هش PBKDF2 با salt تصادفی نگه داشته می‌شود.
+          object AppLock {
+              @Volatile var appUnlocked = false
+              @Volatile var lockShowing = false
+              @Volatile var lastVerify = 0L
+              private val unlockedChats = HashSet<String>()
+              private var lastLeft = 0L
+
+              private fun sp(ctx: Context) = ctx.getSharedPreferences("app_lock", Context.MODE_PRIVATE)
+
+              fun hasPin(ctx: Context): Boolean = sp(ctx).getString("hash", null) != null
+
+              fun enabled(ctx: Context): Boolean = hasPin(ctx) && sp(ctx).getBoolean("enabled", false)
+
+              fun setEnabled(ctx: Context, on: Boolean) {
+                  sp(ctx).edit().putBoolean("enabled", on).apply()
+                  if (on) appUnlocked = true
+              }
+
+              fun graceMs(ctx: Context): Long = sp(ctx).getLong("grace_ms", 60000L)
+
+              fun setGraceMs(ctx: Context, ms: Long) {
+                  sp(ctx).edit().putLong("grace_ms", ms).apply()
+              }
+
+              fun normalizePin(raw: String): String = Utils.normalizeDigits(raw.trim())
+
+              private fun hashOf(pin: String, salt: ByteArray): ByteArray {
+                  val spec = PBEKeySpec(pin.toCharArray(), salt, 60000, 256)
+                  return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+              }
+
+              fun setPin(ctx: Context, raw: String) {
+                  val salt = ByteArray(16)
+                  SecureRandom().nextBytes(salt)
+                  val h = hashOf(normalizePin(raw), salt)
+                  sp(ctx).edit()
+                      .putString("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+                      .putString("hash", Base64.encodeToString(h, Base64.NO_WRAP))
+                      .putInt("fails", 0)
+                      .putLong("until", 0L)
+                      .apply()
+              }
+
+              fun check(ctx: Context, raw: String): Boolean {
+                  val p = sp(ctx)
+                  val saltText = p.getString("salt", null) ?: return false
+                  val hashText = p.getString("hash", null) ?: return false
+                  val salt = Base64.decode(saltText, Base64.NO_WRAP)
+                  val want = Base64.decode(hashText, Base64.NO_WRAP)
+                  return MessageDigest.isEqual(want, hashOf(normalizePin(raw), salt))
+              }
+
+              // بعد از ۵ رمز اشتباه، زمان انتظار افزایشی (۳۰ ثانیه تا ۱۵ دقیقه)
+              fun waitMs(ctx: Context): Long = maxOf(0L, sp(ctx).getLong("until", 0L) - System.currentTimeMillis())
+
+              fun registerFail(ctx: Context) {
+                  val p = sp(ctx)
+                  val fails = p.getInt("fails", 0) + 1
+                  var until = 0L
+                  if (fails >= 5) {
+                      val sec = minOf(900L, 30L shl minOf(fails - 5, 5))
+                      until = System.currentTimeMillis() + sec * 1000L
+                  }
+                  p.edit().putInt("fails", fails).putLong("until", until).apply()
+              }
+
+              fun registerSuccess(ctx: Context) {
+                  lastVerify = SystemClock.elapsedRealtime()
+                  sp(ctx).edit().putInt("fails", 0).putLong("until", 0L).apply()
+              }
+
+              fun onForeground(ctx: Context) {
+                  if (SystemClock.elapsedRealtime() - lastLeft >= graceMs(ctx)) {
+                      appUnlocked = false
+                      unlockedChats.clear()
+                  }
+              }
+
+              fun onBackground() {
+                  lastLeft = SystemClock.elapsedRealtime()
+              }
+
+              fun needsAppUnlock(ctx: Context): Boolean = enabled(ctx) && !appUnlocked
+
+              fun chatLocked(ctx: Context, address: String): Boolean =
+                  hasPin(ctx) && Utils.inSet(ctx, "locked", address)
+
+              // رمز برنامه و رمز گفتگو یکی است؛ اگر همین الان رمز وارد شده، دوباره نمی‌پرسیم
+              fun chatNeedsUnlock(ctx: Context, address: String): Boolean {
+                  if (!chatLocked(ctx, address) || unlockedChats.contains(Utils.key(address))) return false
+                  if (SystemClock.elapsedRealtime() - lastVerify < 3000L) {
+                      markChatUnlocked(address)
+                      return false
+                  }
+                  return true
+              }
+
+              fun markChatUnlocked(address: String) {
+                  unlockedChats.add(Utils.key(address))
+              }
+
+              fun relockChat(address: String) {
+                  unlockedChats.remove(Utils.key(address))
+              }
+
+              // با قفل برنامه، اسکرین‌شات و پیش‌نمایش در برنامه‌های اخیر هم بسته می‌شود
+              fun applySecure(a: Activity) {
+                  if (enabled(a)) a.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                  else a.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+              }
+
+              fun install(app: Application) {
+                  app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                      private var started = 0
+
+                      override fun onActivityCreated(a: Activity, b: Bundle?) {
+                          if (a !is LockActivity) applySecure(a)
+                      }
+
+                      override fun onActivityStarted(a: Activity) {
+                          if (started == 0) onForeground(a)
+                          started++
+                      }
+
+                      override fun onActivityResumed(a: Activity) {
+                          if (a is LockActivity) return
+                          applySecure(a)
+                          if (needsAppUnlock(a)) {
+                              a.window.decorView.visibility = View.INVISIBLE
+                              if (!lockShowing) {
+                                  lockShowing = true
+                                  a.startActivity(Intent(a, LockActivity::class.java).putExtra("mode", "app"))
+                              }
+                          } else {
+                              a.window.decorView.visibility = View.VISIBLE
+                          }
+                      }
+
+                      override fun onActivityPaused(a: Activity) {}
+
+                      override fun onActivityStopped(a: Activity) {
+                          started--
+                          if (started == 0) onBackground()
+                      }
+
+                      override fun onActivitySaveInstanceState(a: Activity, out: Bundle) {}
+
+                      override fun onActivityDestroyed(a: Activity) {}
+                  })
+              }
+          }
+          EOF
+
+          cat > $J/LockActivity.kt <<'EOF'
+          package com.mohsenm.smsapp
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.view.inputmethod.EditorInfo
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          // صفحه رمز. حالت‌ها: app (باز کردن برنامه) | chat (باز کردن گفتگوی قفل‌شده)
+          // verify (فقط تأیید رمز فعلی) | setup (ساخت رمز) | change (تأیید رمز قدیم و ساخت رمز جدید)
+          class LockActivity : Activity() {
+              private var mode = "app"
+              private var phase = "verify"
+              private var first = ""
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var titleTv: TextView
+              private lateinit var subTv: TextView
+              private lateinit var input: EditText
+              private lateinit var errorTv: TextView
+              private lateinit var okBtn: Button
+
+              private fun dp(v: Int) = Utils.dp(this, v)
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      val w = AppLock.waitMs(this@LockActivity)
+                      if (w > 0) {
+                          errorTv.text = "تلاش ناموفق زیاد بود؛ " + ((w + 999) / 1000) + " ثانیه صبر کنید"
+                          okBtn.isEnabled = false
+                          handler.postDelayed(this, 1000)
+                      } else {
+                          errorTv.text = ""
+                          okBtn.isEnabled = true
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  mode = intent.getStringExtra("mode") ?: "app"
+                  phase = if (mode == "setup") "new" else "verify"
+                  window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                  window.setSoftInputMode(
+                      WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
+                              WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                  )
+                  window.statusBarColor = Color.WHITE
+                  window.decorView.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setBackgroundColor(Color.WHITE)
+                      setPadding(dp(28), dp(64), dp(28), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "🔒"
+                      textSize = 44f
+                      gravity = Gravity.CENTER
+                  })
+                  titleTv = TextView(this).apply {
+                      textSize = 22f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.BLACK)
+                      gravity = Gravity.CENTER
+                      setPadding(0, dp(10), 0, dp(6))
+                  }
+                  root.addView(titleTv)
+                  subTv = TextView(this).apply {
+                      textSize = 14f
+                      setTextColor(0xFF666666.toInt())
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, dp(22))
+                  }
+                  root.addView(subTv)
+                  input = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      gravity = Gravity.CENTER
+                      textSize = 22f
+                      setSingleLine(true)
+                      imeOptions = EditorInfo.IME_ACTION_DONE
+                      setPadding(dp(16), dp(12), dp(16), dp(12))
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(18).toFloat()
+                          setColor(0xFFF0F2F5.toInt())
+                      }
+                      setOnEditorActionListener { _, _, _ ->
+                          submit()
+                          true
+                      }
+                  }
+                  root.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  errorTv = TextView(this).apply {
+                      textSize = 13f
+                      setTextColor(0xFFC62828.toInt())
+                      gravity = Gravity.CENTER
+                      setPadding(0, dp(10), 0, dp(10))
+                  }
+                  root.addView(errorTv)
+                  okBtn = Button(this).apply {
+                      isAllCaps = false
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(26).toFloat()
+                          setColor(0xFF1565C0.toInt())
+                      }
+                      setOnClickListener { submit() }
+                  }
+                  root.addView(okBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)))
+                  root.addView(Button(this).apply {
+                      text = if (mode == "app") "خروج" else "انصراف"
+                      isAllCaps = false
+                      setBackgroundColor(Color.TRANSPARENT)
+                      setOnClickListener { cancel() }
+                  })
+                  setContentView(root)
+                  render()
+                  if (phase == "verify" && AppLock.waitMs(this) > 0) tick.run()
+                  input.requestFocus()
+              }
+
+              private fun render() {
+                  when (phase) {
+                      "verify" -> {
+                          titleTv.text = when (mode) {
+                              "app" -> "برنامه قفل است"
+                              "chat" -> intent.getStringExtra("title") ?: "گفتگوی قفل‌شده"
+                              else -> "رمز را وارد کنید"
+                          }
+                          subTv.text = "برای ادامه رمز را وارد کنید"
+                          okBtn.text = "ورود"
+                      }
+                      "new" -> {
+                          titleTv.text = "ساخت رمز"
+                          subTv.text = "حداقل ۴ نویسه. این رمز قابل بازیابی نیست؛ اگر فراموش شود فقط با پاک‌کردن اطلاعات برنامه ریست می‌شود."
+                          okBtn.text = "ادامه"
+                      }
+                      else -> {
+                          titleTv.text = "تکرار رمز"
+                          subTv.text = "رمز را یک‌بار دیگر وارد کنید"
+                          okBtn.text = "ذخیره رمز"
+                      }
+                  }
+                  input.setText("")
+                  errorTv.text = ""
+              }
+
+              private fun submit() {
+                  val text = input.text.toString()
+                  when (phase) {
+                      "verify" -> {
+                          if (AppLock.waitMs(this) > 0) {
+                              tick.run()
+                              return
+                          }
+                          if (AppLock.check(this, text)) {
+                              AppLock.registerSuccess(this)
+                              if (mode == "change") {
+                                  phase = "new"
+                                  render()
+                              } else {
+                                  finishOk()
+                              }
+                          } else {
+                              AppLock.registerFail(this)
+                              input.setText("")
+                              errorTv.text = "رمز اشتباه است"
+                              if (AppLock.waitMs(this) > 0) tick.run()
+                          }
+                      }
+                      "new" -> {
+                          if (AppLock.normalizePin(text).length < 4) {
+                              errorTv.text = "رمز باید حداقل ۴ نویسه باشد"
+                              return
+                          }
+                          first = text
+                          phase = "confirm"
+                          render()
+                      }
+                      else -> {
+                          if (AppLock.normalizePin(text) == AppLock.normalizePin(first)) {
+                              AppLock.setPin(this, text)
+                              finishOk()
+                          } else {
+                              first = ""
+                              phase = "new"
+                              render()
+                              errorTv.text = "دو رمز یکسان نبود؛ دوباره شروع کنید"
+                          }
+                      }
+                  }
+              }
+
+              private fun finishOk() {
+                  if (mode == "app") AppLock.appUnlocked = true
+                  setResult(RESULT_OK)
+                  finish()
+              }
+
+              private fun cancel() {
+                  if (mode == "app") {
+                      finishAffinity()
+                  } else {
+                      setResult(RESULT_CANCELED)
+                      finish()
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  cancel()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  handler.removeCallbacks(tick)
+                  if (mode == "app") AppLock.lockShowing = false
+              }
           }
           EOF
 
@@ -2188,7 +3043,7 @@ jobs:
                       name.setTextColor(Color.BLACK)
                       name.setTypeface(null, Typeface.BOLD)
                       val body = TextView(this@MessageListActivity)
-                      body.text = r.body
+                      body.text = if (AppLock.chatLocked(this@MessageListActivity, r.address)) "🔒 پیام از گفتگوی قفل‌شده" else r.body
                       body.textSize = 14f
                       body.setTextColor(0xFF555555.toInt())
                       body.maxLines = 3
@@ -2227,6 +3082,7 @@ jobs:
                       }
                       old?.uncaughtException(t, e)
                   }
+                  AppLock.install(this)
               }
           }
           EOF
@@ -2261,7 +3117,8 @@ jobs:
                       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                   val pi = PendingIntent.getActivity(ctx, id, open,
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-                  val showPreview = prefs.getBoolean("preview", true)
+                  val locked = AppLock.chatLocked(ctx, address)
+                  val showPreview = prefs.getBoolean("preview", true) && !locked
                   val visibleBody = if (showPreview) body else "پیام جدید دریافت شد"
                   val b = Notification.Builder(ctx, channelId)
                       .setSmallIcon(R.drawable.ic_notification)
@@ -2275,7 +3132,7 @@ jobs:
 
                   // اندروید حداکثر ۳ دکمه نشان می‌دهد:
                   // پیام حاوی کد: کپی کد، خوانده شد، حذف | پیام معمولی: پاسخ، خوانده شد، حذف
-                  val code = if (prefs.getBoolean("copy_code_action", true)) Utils.findCode(body) else null
+                  val code = if (!locked && prefs.getBoolean("copy_code_action", true)) Utils.findCode(body) else null
                   if (code != null) {
                       val ci = Intent(ctx, CopyReceiver::class.java).putExtra("code", code)
                       val cpi = PendingIntent.getBroadcast(ctx, id + 200000, ci,
@@ -2491,6 +3348,7 @@ jobs:
                               "پیام‌های پیکربندی" to {
                                   startActivity(Intent(this@MainActivity, MessageListActivity::class.java).putExtra("mode", "config"))
                               },
+                              "پشتیبان‌گیری و بازیابی" to { startActivity(Intent(this@MainActivity, BackupActivity::class.java)) },
                               "تنظیمات" to { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
                           ))
                       }
@@ -2895,6 +3753,7 @@ jobs:
                   val nq = Utils.normalize(q)
                   val out = ArrayList<Conv>()
                   val seenByName = HashSet<Long>()
+                  val lockCache = HashMap<String, Boolean>()
                   val c = contentResolver.query(
                       Telephony.Sms.CONTENT_URI,
                       arrayOf(
@@ -2909,7 +3768,8 @@ jobs:
                           val addr = it.getString(1) ?: ""
                           val body = it.getString(2) ?: ""
                           val name = Utils.contactName(this, addr)
-                          val bodyHit = Utils.normalize(body).contains(nq)
+                          val locked = lockCache.getOrPut(addr) { AppLock.chatLocked(this, addr) }
+                          val bodyHit = !locked && Utils.normalize(body).contains(nq)
                           val nameHit = Utils.normalize(name).contains(nq) || Utils.normalize(addr).contains(nq)
                           if (bodyHit || (nameHit && seenByName.add(tid))) {
                               out.add(Conv(tid, addr, name, body, it.getLong(3), 0))
@@ -2997,7 +3857,7 @@ jobs:
                               (if (Utils.inSet(this@MainActivity, "muted", c.address)) "🔕" else "")
                       name.setTypeface(null, if (c.unread > 0) Typeface.BOLD else Typeface.NORMAL)
                       snip.maxLines = if (showingSearch) 3 else 2
-                      snip.text = c.snippet
+                      snip.text = if (AppLock.chatLocked(this@MainActivity, c.address)) "🔒 گفتگوی قفل‌شده" else c.snippet
                       date.text = Utils.fmtDate(c.date)
                       val selected = selectedThreads.contains(c.threadId)
                       row.setBackgroundColor(if (selected) 0xFFE8F1FF.toInt() else Color.WHITE)
@@ -3081,6 +3941,7 @@ jobs:
               private val selectedMsgs = LinkedHashSet<Long>()
               private var contactTitle = ""
               private var chatSp = 15f
+              private var lockAsked = false
               private lateinit var titleTv: TextView
               private lateinit var bottomInput: LinearLayout
               private lateinit var selectBar: LinearLayout
@@ -3216,6 +4077,7 @@ jobs:
                           val muted = Utils.inSet(this@ChatActivity, "muted", address)
                           val pinned = Utils.inSet(this@ChatActivity, "pinned", address)
                           val blocked = BlockedStore.isBlocked(this@ChatActivity, address)
+                          val chatLocked = Utils.inSet(this@ChatActivity, "locked", address)
                           AppMenu.show(this@ChatActivity, view, listOf<Pair<String, () -> Unit>>(
                               (if (muted) "فعال کردن صدا" else "بی‌صدا کردن") to {
                                   val on = Utils.toggle(this@ChatActivity, "muted", address)
@@ -3225,6 +4087,7 @@ jobs:
                                   val on = Utils.toggle(this@ChatActivity, "pinned", address)
                                   Toast.makeText(this@ChatActivity, if (on) "پین شد" else "پین برداشته شد", Toast.LENGTH_SHORT).show()
                               },
+                              (if (chatLocked) "برداشتن قفل گفتگو" else "قفل کردن گفتگو") to { toggleChatLock() },
                               "پس‌زمینه این گفتگو" to { pickBackground() },
                               (if (blocked) "رفع مسدودی شماره" else "مسدود کردن شماره") to {
                                   if (blocked) {
@@ -3355,6 +4218,7 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
+                  if (guardLocked()) return
                   try {
                       contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
                   } catch (e: Exception) {
@@ -3373,6 +4237,11 @@ jobs:
                   } catch (e: Exception) {
                   }
                   handler.removeCallbacks(reload)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  if (isFinishing) AppLock.relockChat(address)
               }
 
               @Deprecated("Deprecated in Java")
@@ -3502,6 +4371,19 @@ jobs:
               @Deprecated("Deprecated in Java")
               override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
                   super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 61) {
+                      lockAsked = false
+                      if (resultCode == RESULT_OK) AppLock.markChatUnlocked(address) else finish()
+                      return
+                  }
+                  if (requestCode == 62 && resultCode == RESULT_OK) {
+                      setChatLocked(true)
+                      return
+                  }
+                  if (requestCode == 63 && resultCode == RESULT_OK) {
+                      setChatLocked(false)
+                      return
+                  }
                   if (requestCode == 77 && resultCode == RESULT_OK) {
                       val uri = data?.data ?: return
                       try {
@@ -3511,6 +4393,55 @@ jobs:
                       Utils.setBgImage(this, address, uri.toString())
                       applyBackground()
                   }
+              }
+
+              // قفل گفتگو: تا وارد کردن رمز، محتوای صفحه پنهان می‌ماند
+              private fun guardLocked(): Boolean {
+                  if (isFinishing) return true
+                  if (AppLock.needsAppUnlock(this)) return true
+                  if (!AppLock.chatNeedsUnlock(this, address)) {
+                      if (AppLock.chatLocked(this, address)) {
+                          window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                      }
+                      return false
+                  }
+                  window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                  window.decorView.visibility = View.INVISIBLE
+                  if (!lockAsked) {
+                      lockAsked = true
+                      startActivityForResult(
+                          Intent(this, LockActivity::class.java).putExtra("mode", "chat").putExtra("title", contactTitle),
+                          61
+                      )
+                  }
+                  return true
+              }
+
+              private fun toggleChatLock() {
+                  if (!AppLock.hasPin(this)) {
+                      startActivityForResult(Intent(this, LockActivity::class.java).putExtra("mode", "setup"), 62)
+                      return
+                  }
+                  if (Utils.inSet(this, "locked", address)) {
+                      startActivityForResult(Intent(this, LockActivity::class.java).putExtra("mode", "verify"), 63)
+                  } else {
+                      setChatLocked(true)
+                  }
+              }
+
+              private fun setChatLocked(on: Boolean) {
+                  if (Utils.inSet(this, "locked", address) != on) Utils.toggle(this, "locked", address)
+                  if (on) {
+                      AppLock.markChatUnlocked(address)
+                      window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                  } else {
+                      AppLock.relockChat(address)
+                  }
+                  Toast.makeText(
+                      this,
+                      if (on) "گفتگو قفل شد؛ دفعه بعد برای باز کردن رمز لازم است" else "قفل گفتگو برداشته شد",
+                      Toast.LENGTH_SHORT
+                  ).show()
               }
 
               private fun markRead() {
@@ -4015,6 +4946,41 @@ jobs:
                   }
                   toggle("حالت تاریک", appearance, "dark_mode", false)
 
+                  section("امنیت و قفل")
+                  root.addView(Switch(this).apply {
+                      text = "قفل برنامه با رمز"; textSize = 15f; setTextColor(fg)
+                      isChecked = AppLock.enabled(this@SettingsActivity)
+                      setPadding(0, dp(8), 0, dp(8))
+                      setOnClickListener {
+                          val wantOn = isChecked
+                          isChecked = !wantOn
+                          if (!wantOn) {
+                              startActivityForResult(android.content.Intent(this@SettingsActivity, LockActivity::class.java).putExtra("mode", "verify"), 72)
+                          } else if (AppLock.hasPin(this@SettingsActivity)) {
+                              AppLock.setEnabled(this@SettingsActivity, true)
+                              recreate()
+                          } else {
+                              startActivityForResult(android.content.Intent(this@SettingsActivity, LockActivity::class.java).putExtra("mode", "setup"), 71)
+                          }
+                      }
+                  })
+                  if (AppLock.hasPin(this)) {
+                      val graceValues = listOf(0L, 30000L, 60000L, 300000L)
+                      choice("قفل خودکار پس از خروج از برنامه", listOf("بلافاصله", "۳۰ ثانیه", "۱ دقیقه", "۵ دقیقه"), graceValues.indexOf(AppLock.graceMs(this))) {
+                          AppLock.setGraceMs(this, graceValues[it])
+                      }
+                      root.addView(Button(this).apply {
+                          text = "تغییر رمز"
+                          setOnClickListener {
+                              startActivityForResult(android.content.Intent(this@SettingsActivity, LockActivity::class.java).putExtra("mode", "change"), 73)
+                          }
+                      })
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "با قفل برنامه، اسکرین‌شات و پیش‌نمایش در برنامه‌های اخیر هم غیرفعال می‌شود. برای قفل کردن یک گفتگوی خاص، داخل همان گفتگو از منوی ⋮ «قفل کردن گفتگو» را بزنید. رمز قابل بازیابی نیست."
+                      textSize = 13f; setTextColor(muted); setPadding(0, dp(8), 0, dp(4))
+                  })
+
                   section("رفتار برنامه")
                   toggle("تأیید پیش از حذف پیام", appearance, "confirm_delete", true)
                   toggle("بازگشت با کشیدن صفحه به راست", appearance, "swipe_back", true)
@@ -4045,11 +5011,32 @@ jobs:
                   })
 
                   root.addView(Button(this).apply {
+                      text = "پشتیبان‌گیری و بازیابی پیام‌ها"
+                      setOnClickListener { startActivity(android.content.Intent(this@SettingsActivity, BackupActivity::class.java)) }
+                  })
+                  root.addView(Button(this).apply {
                       text = "بازگشت به گفتگوها"
                       setOnClickListener { finish() }
                   })
                   val scroll = android.widget.ScrollView(this).apply { isFillViewport = true; addView(root) }
                   setContentView(scroll)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (resultCode != RESULT_OK) return
+                  when (requestCode) {
+                      71 -> {
+                          AppLock.setEnabled(this, true)
+                          recreate()
+                      }
+                      72 -> {
+                          AppLock.setEnabled(this, false)
+                          recreate()
+                      }
+                      73 -> recreate()
+                  }
               }
           }
           EOF
